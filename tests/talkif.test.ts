@@ -35,6 +35,19 @@ test('call tasks: readers pass, anything that changes is refused', async () => {
   expect(readOnlyDenial({ tool: 'Agent', remote: true })).toMatch(/read-only/)
 })
 
+test('call tasks: a reader\'s flags that run a program, write or open a browser are refused', async () => {
+  for (const ok of ['git log --pretty=oneline -3', 'git diff --no-ext-diff --no-textconv', 'git show --stat HEAD', 'git log --oneline -- src', 'rg -uu --json foo', 'rg -w foo', 'gh run list -L 5', 'gh issue view 3 --comments', 'gh release list -R acme/app', 'grep -o foo a.txt']) {
+    expect(isReadOnlyCommand(ok)).toBe(true)
+  }
+  for (const bad of [
+    'rg --hostname-bin=/tmp/x foo', 'rg --pre-glob "*" --pre sh foo', 'rg "--pre=sh" foo', "rg --pr''e=sh foo", 'rg -z foo', 'rg -uz foo', 'rg --search-zip foo',
+    'git diff --ext-diff', 'git diff --ext', 'git show --textconv HEAD', 'git log -p --textc', 'git diff --output=x', 'git diff --outp=x', 'git log --show-signature', 'git log --format=%H %G?',
+    'gh pr view 12 --web', 'gh pr list -w', 'gh issue view 3 -cw', 'gh api list', 'gh api repos/x', 'gh myext view', 'gh alias list', 'gh secret list', 'gh pr checkout 12',
+  ]) {
+    expect(isReadOnlyCommand(bad)).toBe(false)
+  }
+})
+
 test('secrets never leave in a bridge body', async () => {
   const text = [
     'key sk-ant-api03-FAKEFAKEFAKEFAKEFAKE and ghp_FAKEFAKEFAKEFAKEFAKEFAKE',

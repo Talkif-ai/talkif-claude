@@ -2,16 +2,39 @@
 // read are let through. An allowlist, not a list of writers: a tool this file does
 // not know (an MCP tool, a publish, a message, a schedule) is refused too. A Bash
 // command passes only when every part of it is on a short list of read-only
-// commands; anything the list does not know (env prefixes, redirects,
-// substitutions, quoting) is refused.
+// commands, without a flag that makes it run a program, write or open a browser;
+// anything the list does not know (env prefixes, redirects, substitutions) is
+// refused, and quotes are taken off a word before it is judged.
 
 // Tools that only read, or only touch the session's own task list.
 const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'LSP', 'NotebookRead', 'ToolSearch', 'TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet'])
 
-// Plain readers. `rg --pre` runs a program per file, so it is refused below.
-const READERS = new Set(['ls', 'cat', 'head', 'tail', 'grep', 'rg', 'pwd', 'wc'])
+// Plain readers: none of their flags runs a program, writes a file or goes to the network.
+const READERS = new Set(['ls', 'cat', 'head', 'tail', 'grep', 'pwd', 'wc'])
 const GIT_READ = new Set(['status', 'log', 'diff', 'show'])
+// gh nouns whose view and list only read. Any other word there can be an alias or an
+// extension (a program of its own), and `gh api` sends any request.
+const GH_NOUNS = new Set(['pr', 'issue', 'run', 'repo', 'release', 'workflow', 'label'])
 const GH_READ = new Set(['view', 'list'])
+
+// Flags of an allowed command that run a program, write or open a browser. Words are
+// judged with their quotes removed (`"--pre=sh"` is --pre=sh to the program).
+// Every command: --output writes a file.
+const writesOutput = (word: string): boolean => word.startsWith('--output')
+// rg: --pre and --pre-glob run a program per file, --hostname-bin runs one, -z
+// (--search-zip, also inside a cluster such as -uz) runs decompression programs.
+const rgRefuses = (word: string): boolean => /^--(?:pre|pre-glob|hostname-bin|search-zip)(?:=|$)/.test(word) || /^-[A-Za-z]*z/.test(word)
+// git: --ext-diff and --textconv run configured programs, --show-signature and the %G
+// format placeholders run gpg, --output writes. git takes any unambiguous start of a long
+// option (--ext, --textc), so a flag that can be the start of one of these is refused.
+// --no-ext-diff and --no-textconv only turn them off and pass.
+const GIT_DENIED = ['--ext-diff', '--textconv', '--show-signature', '--output']
+const gitRefuses = (word: string): boolean => {
+  const name = word.split('=')[0] ?? word
+  return (name.length > 2 && name.startsWith('--') && GIT_DENIED.some(d => d.startsWith(name))) || word.includes('%G')
+}
+// gh: --web (-w, also inside a cluster) opens a browser.
+const ghRefuses = (word: string): boolean => word === '--web' || word.startsWith('--web=') || /^-[A-Za-z]*w/.test(word)
 
 // Harmless stderr redirects are dropped before the check; every other redirect,
 // substitution, background job or subshell refuses the whole command.
@@ -20,15 +43,20 @@ const UNSAFE = /[<>`&()$\n\r\\]/
 
 const segmentIsReadOnly = (segment: string): boolean => {
   if (UNSAFE.test(segment)) return false
-  const words = segment.trim().split(/\s+/).filter(Boolean)
+  const words = segment
+    .trim()
+    .split(/\s+/)
+    .map(w => w.replace(/["']/g, ''))
+    .filter(Boolean)
   const [cmd, sub, third] = words
   if (!cmd) return false
-  if (words.some(w => w.startsWith('--output') || w.startsWith('--pre'))) return false
+  if (words.some(writesOutput)) return false
   if (READERS.has(cmd)) return true
+  if (cmd === 'rg') return !words.some(rgRefuses)
   // `git -c …` / `git --git-dir …` before the subcommand can run a configured program.
-  if (cmd === 'git') return sub !== undefined && GIT_READ.has(sub)
-  // gh <noun> view|list (gh pr view 12, gh run list): never gh api or anything that writes.
-  if (cmd === 'gh') return sub !== undefined && /^[a-z-]+$/.test(sub) && third !== undefined && GH_READ.has(third)
+  if (cmd === 'git') return sub !== undefined && GIT_READ.has(sub) && !words.some(gitRefuses)
+  // gh <noun> view|list (gh pr view 12, gh run list): never gh api, an alias or an extension.
+  if (cmd === 'gh') return sub !== undefined && GH_NOUNS.has(sub) && third !== undefined && GH_READ.has(third) && !words.some(ghRefuses)
   return false
 }
 
