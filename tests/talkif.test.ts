@@ -111,10 +111,10 @@ test('setup: the key comes from the apiKey option only; the URL is the apiUrl op
   expect(DEFAULT_API_URL).toBe('https://api.talkif.ai')
   const custom = resolveCredentials({ apiKey: 'k1', apiUrl: ' https://api.example.test/ ' })
   expect(custom.ok && custom.credentials.url).toBe('https://api.example.test')
-  // Not an http(s) address: a setup problem, never a silent fallback.
+  // Not an https:// address: a setup problem, never a silent fallback.
   const bad = resolveCredentials({ apiKey: 'k1', apiUrl: 'api.example.test' })
   expect(bad.ok).toBe(false)
-  if (!bad.ok) expect(bad.problem.reason).toMatch(/not an http/)
+  if (!bad.ok) expect(bad.problem.reason).toMatch(/not an https/)
   // No key in the option: nothing else on the machine is read for one.
   expect(resolveCredentials({ apiKey: '  ', apiUrl: '' })).toEqual({ ok: false, problem: NO_KEY_PROBLEM })
 })
@@ -917,6 +917,24 @@ test('a wrong API URL option is never echoed, and a key pasted there is called o
   expect(p.reason).toMatch(/holds an API key/)
   expect(p.next).toMatch(/revoke it/)
   expect(badUrlProblem('ftp://x').reason).not.toContain('ftp://x')
+})
+
+test('the API URL option takes https:// only; plain http:// only for this computer', async () => {
+  const url = (apiUrl: string) => {
+    const r = resolveCredentials({ apiKey: 'k1', apiUrl })
+    return r.ok ? r.credentials.url : undefined
+  }
+  expect(url('https://api.example.test:8443/')).toBe('https://api.example.test:8443')
+  expect(url('http://localhost:5001')).toBe('http://localhost:5001')
+  expect(url('http://127.0.0.1:8080/')).toBe('http://127.0.0.1:8080')
+  expect(url('http://localhost')).toBe('http://localhost')
+  for (const bad of ['http://api.example.test', 'http://localhost.example.test', 'http://localhost@example.test', 'http://127.0.0.1.example.test', 'https://user:pw@api.example.test', 'HTTP://example.test']) {
+    expect(url(bad)).toBe(undefined)
+  }
+  const plain = badUrlProblem('http://api.example.test')
+  expect(plain.reason + plain.next).not.toContain('api.example.test')
+  expect(plain.reason).toMatch(/plain http:\/\//)
+  expect(plain.next).toMatch(/https:\/\//)
 })
 
 import { IDLE_PROMPT, folderLabel, fallbackRecap } from '../hooks/register'

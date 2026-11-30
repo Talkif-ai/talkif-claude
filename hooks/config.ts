@@ -57,22 +57,39 @@ export const NO_KEY_PROBLEM: Problem = {
 
 /**
  * The apiUrl option as a base URL (no trailing slash), DEFAULT_API_URL when empty,
- * or undefined when it is not an http(s) URL.
+ * or undefined when it is not an https:// URL. The key goes out with every request,
+ * so plain http:// is taken only for a server on this computer (localhost, 127.0.0.1).
  */
 export function normalizeApiUrl(raw: string): string | undefined {
   const url = raw.trim().replace(/\/+$/, '')
   if (!url) return DEFAULT_API_URL
-  return /^https?:\/\/[^/\s]+/.test(url) ? url : undefined
+  if (!/^https?:\/\/[^/\s]+/.test(url)) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    return undefined
+  }
+  if (parsed.username || parsed.password) return undefined
+  if (parsed.protocol === 'https:') return url
+  return parsed.protocol === 'http:' && LOCAL_HOSTS.has(parsed.hostname) ? url : undefined
 }
+
+const LOCAL_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1'])
+const isPlainHttp = (raw: string): boolean => /^http:\/\//i.test(raw.trim())
 
 // The value itself is never shown: people paste keys into the wrong field, and this
 // text lands in the transcript.
 export const badUrlProblem = (raw: string): Problem => ({
   reason: /^tif_/.test(raw.trim())
     ? 'the API URL option holds an API key, not an address'
-    : 'the API URL option is not an http:// or https:// address',
+    : isPlainHttp(raw)
+    ? 'the API URL option is a plain http:// address; your API key would travel unencrypted'
+    : 'the API URL option is not an https:// address',
   next: /^tif_/.test(raw.trim())
     ? `that key is now on screen: revoke it in app.talkif.ai → Developer → Credentials, put a new key in the Talkif API key option, and empty the API URL option (empty means ${DEFAULT_API_URL})`
+    : isPlainHttp(raw)
+    ? `use the server's https:// address in /plugin → talkif → Configure options (plain http:// works only for localhost and 127.0.0.1), or empty it to use Talkif (${DEFAULT_API_URL})`
     : `empty the API URL option in /plugin → talkif → Configure options to use Talkif (${DEFAULT_API_URL})`,
 })
 
