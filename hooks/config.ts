@@ -162,6 +162,8 @@ export function folderAllowed(cwd: string, folders: readonly string[]): boolean 
 /** A 401/403 from the backend, said so the user knows what to do; undefined for any other status. */
 export function refusalReason(status: number, text: string): Problem | undefined {
   if (status !== 401 && status !== 403) return undefined
+  // A session's secret did not match: the key is fine, the session registers again.
+  if (text.includes('session_secret_required')) return undefined
   if (text.includes('connectors_consent_required')) {
     return { reason: 'Connectors are not turned on for your Talkif account', next: 'an owner or admin turns them on in app.talkif.ai under Developer → Integrations. The plugin checks again every 30 seconds' }
   }

@@ -697,7 +697,8 @@ type BridgeTurn = { requestId: string; callId: string; messages: unknown[]; kind
 // received: the last call_ended item got, confirmed on the next poll (the server sends it until then).
 // callEnds: the server said it sends call outcomes (false on an older server: no transcripts arrive).
 // lead: this session is the developer's lead in this account (undefined: that Talkif does not know leads).
-type Bridge = { name: string; key: string; session: string | undefined; failures: number; accountName?: string; timer?: Timer; received?: string; callEnds?: boolean; lead?: boolean }
+// secret: the session's secret from the register answer; every request carries it (undefined: an older Talkif gave none).
+type Bridge = { name: string; key: string; session: string | undefined; failures: number; accountName?: string; timer?: Timer; received?: string; callEnds?: boolean; lead?: boolean; secret?: string }
 const labelOf = (b: Bridge): string => accountLabel(b.name, b.accountName)
 const bridges: Bridge[] = []
 const personalBridge = (): Bridge | undefined => bridges.find(b => b.name === 'personal')
@@ -995,16 +996,68 @@ const turnPrompt = (messages: unknown[]): string =>
     `If the developer says goodbye or the call should end, end your reply with ${END_MARK}.`,
   ].join('\n')
 
+// The session's secret (register with sessionSecret: true): with it, the session id alone
+// does not reach the session. Sent on every request, also on registering again, where it
+// keeps the same session; kept in the plugin's store so a reload keeps it (open tasks are
+// tied to the session id). Never logged, traced or shown.
+const SESSION_SECRET_HEADER = 'X-Talkif-Session-Secret'
+const SECRET_REQUIRED = 'session_secret_required'
+// base64url as Talkif sends it; anything else (a damaged store) is never put in a header.
+const isSessionSecret = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{20,200}$/.test(v)
+const secretStoreKey = async ($: EngineInterface, bridge: Bridge): Promise<string> =>
+  `sessionSecret:${(await loadEnv($)).url}:${await $.session.id()}:${bridge.name}`
+
+async function saveSecret($: EngineInterface, bridge: Bridge) {
+  const key = await secretStoreKey($, bridge)
+  try {
+    if (bridge.secret) await $.store.set(key, bridge.secret)
+    else await $.store.delete(key)
+  } catch (err) {
+    $.ui.log(`could not keep the Talkif session for a reload: ${String(err)}`)
+  }
+}
+
+async function loadSecret($: EngineInterface, bridge: Bridge): Promise<string | undefined> {
+  try {
+    const saved: unknown = await $.store.get(await secretStoreKey($, bridge))
+    return isSessionSecret(saved) ? saved : undefined
+  } catch (err) {
+    $.ui.log(`could not read the kept Talkif session: ${String(err)}`)
+    return undefined
+  }
+}
+
+/** The session is gone or not ours any more: forget it and its secret; the next poll registers again. */
+async function forgetSession($: EngineInterface, bridge: Bridge) {
+  bridge.session = undefined
+  // Talkif ends a lead with its session.
+  if (bridge.lead) bridge.lead = false
+  bridge.secret = undefined
+  await saveSecret($, bridge)
+}
+
 // Every request of the session bridge goes to the Talkif API over HTTPS (the apiUrl
-// option when set), with the bridge's key.
+// option when set), with the bridge's key and the session's secret when it has one.
 async function bridgeFetch($: EngineInterface, bridge: Bridge, path: string, method: string, body?: unknown) {
   const { url } = await loadEnv($)
-  return $.http.fetch(`${url}/api/v1/session-bridge${path}`, {
+  const session = bridge.session
+  const secret = bridge.secret
+  const res = await $.http.fetch(`${url}/api/v1/session-bridge${path}`, {
     method,
-    headers: { Authorization: `Bearer ${bridge.key}`, 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
+    headers: {
+      Authorization: `Bearer ${bridge.key}`,
+      'Content-Type': 'application/json',
+      'User-Agent': USER_AGENT,
+      ...(secret ? { [SESSION_SECRET_HEADER]: secret } : {}),
+    },
     // Replies, events, recaps and briefings reach a call and the channel log: no secret goes out.
     body: body === undefined ? undefined : JSON.stringify(redactBody(body)),
   })
+  // Refused for its secret: forget the session, unless a newer registration replaced it meanwhile.
+  if (res.status === 401 && session !== undefined && errorCode(res.text) === SECRET_REQUIRED && bridge.session === session && bridge.secret === secret) {
+    await forgetSession($, bridge)
+  }
+  return res
 }
 
 // "repo (branch)" of the session's working directory, so the agent can tell sessions apart.
@@ -1064,6 +1117,8 @@ export const askPrompt = (question: string, asker: string | undefined, fromSessi
   ].join('\n')
 
 async function bridgeRegister($: EngineInterface, bridge: Bridge): Promise<boolean> {
+  // After a reload: the kept secret goes with the registration, so Talkif hands back the same session.
+  bridge.secret ??= await loadSecret($, bridge)
   // clientKey = this Claude Code session: registering again (restart, reload) gets the same bridge session.
   const res = await bridgeFetch($, bridge, '', 'POST', {
     label: await spokenName($),
@@ -1093,6 +1148,8 @@ async function bridgeRegister($: EngineInterface, bridge: Bridge): Promise<boole
     presence: true,
     // Whether this session is the developer's lead (lead turns, and the state now in the answer).
     lead: true,
+    // A secret for this session, sent with every request about it from now on.
+    sessionSecret: true,
   })
   if (!res.ok) {
     const refused = refusal(res.status, res.text)
@@ -1101,6 +1158,10 @@ async function bridgeRegister($: EngineInterface, bridge: Bridge): Promise<boole
     return false
   }
   const body: unknown = JSON.parse(res.text)
+  // The secret first: what follows the registration already talks about the session. An older
+  // Talkif gives none and works as before.
+  bridge.secret = isRecord(body) && isSessionSecret(body.sessionSecret) ? body.sessionSecret : undefined
+  await saveSecret($, bridge)
   bridge.session = isRecord(body) && typeof body.sessionId === 'string' ? body.sessionId : undefined
   bridge.accountName = accountNameOf(body) ?? bridge.accountName
   const sendsEnds = isRecord(body) && body.callEnds === true
@@ -1920,9 +1981,8 @@ async function leaveBridge($: EngineInterface) {
     if (!bridge.session) continue
     await bridgeFetch($, bridge, `/${bridge.session}`, 'DELETE').catch(() => undefined)
     await trace($, 'out', bridge.name, 'left', 'switched off with /talkif')
-    bridge.session = undefined
-    // A session that leaves is no lead any more (Talkif ends it too).
-    if (bridge.lead) bridge.lead = false
+    // A session that leaves is no lead any more (Talkif ends it too), and its secret is over.
+    await forgetSession($, bridge)
   }
   await refreshStatus($)
 }
@@ -2300,8 +2360,10 @@ async function bridgePoll($: EngineInterface, bridge: Bridge) {
     // The server has the confirmation (any answer but a failure): stop sending it.
     if (confirming && bridge.received === confirming) bridge.received = undefined
     if (res.status === 404) {
-      bridge.session = undefined // expired: register again next round
-      if (bridge.lead) bridge.lead = false // and Talkif ended its lead
+      // Expired (and Talkif ended its lead): register again next round.
+      await forgetSession($, bridge)
+    } else if (res.status === 401 && errorCode(res.text) === SECRET_REQUIRED) {
+      // Not this session's secret: bridgeFetch forgot it, so the next round registers again.
     } else if (res.status === 200) {
       const body: unknown = JSON.parse(res.text)
       if (isRecord(body) && body.kind === 'call_ended' && typeof body.requestId === 'string') {
@@ -3403,7 +3465,7 @@ export const register: Register = (on, options) => {
     for (const bridge of bridges) {
       if (!bridge.session) continue
       await bridgeFetch($, bridge, `/${bridge.session}`, 'DELETE').catch(() => undefined)
-      bridge.session = undefined
+      await forgetSession($, bridge)
     }
     return next(e)
   })

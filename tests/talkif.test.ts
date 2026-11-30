@@ -461,8 +461,8 @@ function fakeTalkif(on: On) {
     sendsEnds: true,
     // More fields of the register answer (a newer Talkif's, e.g. lead).
     registerAnswer: {} as Record<string, unknown>,
-    // Every request after registering: method, path and body.
-    requests: [] as { method: string; path: string; body: unknown }[],
+    // Every request after registering: method, path, body and the session secret it carried.
+    requests: [] as { method: string; path: string; body: unknown; secret?: string }[],
     // GET /calls/{id}/transcript: the status it answers with.
     transcriptStatus: 403,
     // $.tool.register refuses every tool (a hand-added server named "talkif" owns the names).
@@ -487,7 +487,7 @@ function fakeTalkif(on: On) {
     if (world.offline) throw new Error('getaddrinfo ENOTFOUND api.talkif.ai')
     const path = new URL(e.url).pathname.replace(/^\/api\/v1/, '')
     const method = e.init?.method ?? 'GET'
-    world.requests.push({ method, path, body: typeof e.init?.body === 'string' ? JSON.parse(e.init.body) : undefined })
+    world.requests.push({ method, path, body: typeof e.init?.body === 'string' ? JSON.parse(e.init.body) : undefined, secret: e.init?.headers?.['X-Talkif-Session-Secret'] })
     const extra = world.extra?.(method, path, typeof e.init?.body === 'string' ? JSON.parse(e.init.body) : undefined)
     if (extra !== undefined) return extra
     if (path === '/session-bridge' && method === 'POST') {
@@ -2598,4 +2598,103 @@ test('read-only: with callTasks session a turn of the plugin\'s own prompt keeps
   expect(prompt).toMatch(/call_me when they are away/)
   await $.turn.start({ turnId: 't-question', text: prompt })
   expect((await $.tool.call({ tool: 'Edit', file_path: 'src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBe(undefined)
+})
+
+// ---- 0.31.8: the session's secret ----
+
+const SECRET_A = 'c2VjcmV0LWEtMzItYnl0ZXMtb2YtcmFuZG9tLWRhdGEh'
+const SECRET_B = 'c2VjcmV0LWItMzItYnl0ZXMtb2YtcmFuZG9tLWRhdGEh'
+const SECRET_KEY = 'sessionSecret:https://api.talkif.ai:session-test:personal'
+
+test('session secret: asked for at register, sent with every request about the session, kept for a reload and cleared at the end', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const kept = memoryStore(on)
+  const world = fakeTalkif(on)
+  world.consent = true
+  world.registerAnswer = { sessionSecret: SECRET_A }
+  on('prompt.submit', () => ({ drop: 'captured by the test' }))
+  on('session.end', () => ({ sessionId: 'session-test' }))
+  await startSession($)
+  await clock.settle()
+  expect(world.registerBodies[0]).toMatchObject({ sessionSecret: true })
+  // The first registration has no secret to send.
+  expect(world.requests.find(r => r.path === '/session-bridge' && r.method === 'POST')?.secret).toBe(undefined)
+  expect(kept.get(SECRET_KEY)).toBe(SECRET_A)
+  // A ring names the session in its body: it carries the secret too, like every request after registering.
+  const rang = await $.tool.call({ tool: 'mcp__talkif__call_me' as `mcp__${string}__${string}`, questions: ['Ship it?'] })
+  expect(rang.isError).toBeFalsy()
+  await clock.settle()
+  const after = world.requests.filter(r => r.path.startsWith('/session-bridge/'))
+  expect(after.some(r => r.path === '/session-bridge/bridge-1/next')).toBe(true)
+  expect(after.some(r => r.path === '/session-bridge/calls')).toBe(true)
+  for (const r of after) expect(r.secret).toBe(SECRET_A)
+  // Never in a log line or a request body.
+  expect(world.logs.join('\n')).not.toContain(SECRET_A)
+  expect(JSON.stringify(world.requests.map(r => r.body))).not.toContain(SECRET_A)
+  // Leaving ends it: the DELETE carries it, then the store forgets it.
+  await $.session.end({ reason: 'exit' })
+  expect(world.requests.find(r => r.method === 'DELETE')?.secret).toBe(SECRET_A)
+  expect(kept.has(SECRET_KEY)).toBe(false)
+})
+
+test('session secret: a reload registers again with the kept secret; an older Talkif that gives none works as before', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const kept = memoryStore(on, { [SECRET_KEY]: SECRET_A })
+  const world = fakeTalkif(on)
+  world.consent = true
+  on('prompt.submit', () => ({ drop: 'captured by the test' }))
+  await startSession($)
+  await clock.settle()
+  const register = world.requests.find(r => r.path === '/session-bridge' && r.method === 'POST')
+  expect(register?.secret).toBe(SECRET_A)
+  // This Talkif answered without a secret: none is sent or kept from now on.
+  expect(kept.has(SECRET_KEY)).toBe(false)
+  const polls = world.requests.filter(r => r.path === '/session-bridge/bridge-1/next')
+  expect(polls.length).toBeGreaterThan(0)
+  for (const r of polls) expect(r.secret).toBe(undefined)
+})
+
+test('session secret: refused for its secret, the session is forgotten and registers again without it', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const kept = memoryStore(on, { [SECRET_KEY]: SECRET_A })
+  const world = fakeTalkif(on)
+  world.consent = true
+  world.registerAnswer = { sessionSecret: SECRET_A }
+  let refuseOnce = true
+  world.extra = (method, path) => {
+    if (refuseOnce && method === 'GET' && path === '/session-bridge/bridge-1/next') {
+      refuseOnce = false
+      world.registerAnswer = { sessionSecret: SECRET_B }
+      return fakeJson(401, { code: 'session_secret_required' })
+    }
+    return undefined
+  }
+  on('prompt.submit', () => ({ drop: 'captured by the test' }))
+  await startSession($)
+  await clock.settle()
+  await clock.advance(5_000)
+  const registers = world.requests.filter(r => r.path === '/session-bridge' && r.method === 'POST')
+  expect(registers.length).toBe(2)
+  // The second registration no longer sends the refused secret, and keeps the new one.
+  expect(registers[1]?.secret).toBe(undefined)
+  expect(kept.get(SECRET_KEY)).toBe(SECRET_B)
+  expect(world.requests.filter(r => r.path === '/session-bridge/bridge-1/next').at(-1)?.secret).toBe(SECRET_B)
+  // Not a refused key: the bridge is not paused.
+  expect(world.logs.join('\n')).not.toMatch(/API key was refused/)
+})
+
+test('session secret: only a well-formed secret from the store goes into a header', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  memoryStore(on, { [SECRET_KEY]: 'x\r\nX-Other: 1' })
+  const world = fakeTalkif(on)
+  world.consent = true
+  on('prompt.submit', () => ({ drop: 'captured by the test' }))
+  await startSession($)
+  await clock.settle()
+  expect(world.requests.find(r => r.path === '/session-bridge' && r.method === 'POST')?.secret).toBe(undefined)
+})
+
+test('refusals: a session secret that did not match is not a refused key', () => {
+  expect(refusalReason(401, JSON.stringify({ code: 'session_secret_required' }))).toBe(undefined)
+  expect(refusalReason(401, JSON.stringify({ code: 'unauthorized' }))?.reason).toMatch(/refused/)
 })
