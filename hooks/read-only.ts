@@ -295,7 +295,7 @@ export const readOnlyDenial = (call: GuardedCall): string | undefined => {
  * even while a call task runs in the same session.
  *
  * A turn the plugin started with a prompt of its own that came from no call (another
- * agent's update, question, submission or cancel; an interview's answers) is covered
+ * agent's update, question, submission or cancel; a teammate's interview answers) is covered
  * the same way, but is not a call task's turn: turnId() leaves it out.
  */
 export class CallTaskScope {

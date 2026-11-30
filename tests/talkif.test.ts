@@ -2568,20 +2568,33 @@ test('read-only: a question, a review, a result, an update and a cancel from ano
   expect((await $.tool.call({ tool: 'Edit', file_path: 'src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBe(undefined)
 })
 
-test('read-only: an interview\'s answers come back in a read-only turn', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+test('read-only: a teammate\'s interview answers come back read-only; the developer\'s own keep normal permissions', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
   const { clock, world, prompts } = ownTurnWorld($, on)
   world.transcriptStatus = 200
   await startSession($)
   await clock.settle()
-  const rang = await $.tool.call({ tool: callMeTool, questions: ['Ship it?'] })
-  expect(rang.isError).toBeFalsy()
-  world.deliver({ requestId: 'end-1', callId: 'call-ring', messages: [], kind: 'call_ended', status: 'completed', transcript: 'Human: yes, ship it' })
+  const edit = () => $.tool.call({ tool: 'Edit', file_path: 'src/a.ts', old_string: 'a', new_string: 'b' })
+  // A teammate's answers: their words, read-only.
+  expect((await $.tool.call({ tool: callMeTool, questions: ['Keep the old page?'], to: 'ömer' })).isError).toBeFalsy()
+  world.deliver({ requestId: 'end-1', callId: 'call-ring', messages: [], kind: 'call_ended', status: 'completed', transcript: 'Human: no' })
   await clock.settle()
-  const prompt = prompts.at(-1) ?? ''
-  expect(prompt).toMatch(/interview call call-ring/)
-  expect(prompt).toMatch(/runs read-only/)
-  await $.turn.start({ turnId: 't-answers', text: prompt })
-  expect((await $.tool.call({ tool: 'Write', file_path: 'a', content: 'b' })).deny ?? '').toMatch(/read-only/)
+  const teammate = prompts.at(-1) ?? ''
+  expect(teammate).toMatch(/interview call call-ring with Ömer/)
+  expect(teammate).toMatch(/runs read-only/)
+  await $.turn.start({ turnId: 't-teammate', text: teammate })
+  expect((await edit()).deny ?? '').toMatch(/read-only/)
+  await $.turn.complete({ answer: 'ok', durationMs: 1_000, isAborted: false, turnId: 't-teammate', reason: 'answer' })
+  await clock.advance(20 * 60_000)
+  // The developer's own answers to this session's questions: their decision, acted on as before.
+  expect((await $.tool.call({ tool: callMeTool, questions: ['Start the run now?'] })).isError).toBeFalsy()
+  world.deliver({ requestId: 'end-2', callId: 'call-ring', messages: [], kind: 'call_ended', status: 'completed', transcript: 'Human: yes, start it' })
+  await clock.settle()
+  const own = prompts.at(-1) ?? ''
+  expect(own).toMatch(/with the developer was answered/)
+  expect(own).not.toMatch(/read-only/)
+  await $.turn.start({ turnId: 't-own', text: own })
+  expect((await edit()).deny).toBe(undefined)
+  expect((await $.tool.call({ tool: 'Bash', command: 'git push' })).deny).toBe(undefined)
 })
 
 test('read-only: with callTasks session a turn of the plugin\'s own prompt keeps the session\'s permissions', { options: { apiKey: 'tif_test_FAKE', callTasks: 'session' } }, async ($, on) => {

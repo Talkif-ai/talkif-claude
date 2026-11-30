@@ -597,11 +597,13 @@ async function callEnded($: EngineInterface, turn: BridgeTurn) {
               fenceUntrusted('call-transcript', fetched.transcript),
             ]
           : [fetched.missing]),
-        ownTurnRule(),
+        // A teammate's answers are their words: read-only. The developer's own answers to this
+        // session's own questions are their decision, to act on with normal permissions.
+        armed.callee ? ownTurnRule() : '',
       ]
         .filter(Boolean)
         .join('\n'),
-    })
+    }, { developerAnswers: !armed.callee })
     return
   }
   // Unanswered rings and failed setups carry nothing to act on; nor does a call
@@ -2666,7 +2668,8 @@ const autoRings: number[] = []
 const talkifTurns = new Set<string>()
 // The texts of this plugin's own prompts, until their turn starts.
 // The plugin's own prompts until their turn starts, oldest first, with when each was submitted.
-type OwnPrompt = { text: string; at: number }
+// developerAnswers: the developer's own answers on a call this session rang them for; its turn keeps normal permissions.
+type OwnPrompt = { text: string; at: number; developerAnswers?: boolean }
 const talkifTexts: OwnPrompt[] = []
 const OWN_PROMPTS_KEEP = 20
 // The engine shows a plugin's prompt to the model under one line naming the plugin
@@ -2687,8 +2690,8 @@ const isOwnPrompt = (turnText: string, own: string): boolean => {
  * known as Talkif's and its mark as the plugin's own. The plugin's own prompt.submit hook does not
  * see what the plugin submits. One that did not enter (a hook dropped it) is forgotten at once.
  */
-async function submitOwn($: EngineInterface, input: { text: string }) {
-  const own: OwnPrompt = { text: input.text, at: await $.clock.now() }
+async function submitOwn($: EngineInterface, input: { text: string }, opts: { developerAnswers?: boolean } = {}) {
+  const own: OwnPrompt = { text: input.text, at: await $.clock.now(), ...(opts.developerAnswers ? { developerAnswers: true } : {}) }
   talkifTexts.push(own)
   for (const old of talkifTexts.slice(0, Math.max(0, talkifTexts.length - OWN_PROMPTS_KEEP))) await forgetOwnPrompt($, old)
   let entered = false
@@ -2703,10 +2706,10 @@ async function submitOwn($: EngineInterface, input: { text: string }) {
 }
 
 /** The plugin's own prompt a turn starts with, taken once; none unless the turn's text is exactly one. */
-const takeTalkifText = (text: string): string | undefined => {
+const takeTalkifText = (text: string): OwnPrompt | undefined => {
   const i = talkifTexts.findIndex(p => isOwnPrompt(text, p.text))
   if (i < 0) return undefined
-  return talkifTexts.splice(i, 1)[0]?.text
+  return talkifTexts.splice(i, 1)[0]
 }
 
 /** The task a prompt of the plugin's is for: the instruction mark it starts with. */
@@ -3471,7 +3474,8 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.start', async ($, e, next) => {
-    const own = !e.agentId && e.text.trim() ? takeTalkifText(e.text) : undefined
+    const ownPrompt = !e.agentId && e.text.trim() ? takeTalkifText(e.text) : undefined
+    const own = ownPrompt?.text
     // Only the mark the plugin put at the start of a prompt of its own links this turn to a task:
     // text from another agent or a call can hold one anywhere, and its turn's words would go out.
     const mark = own === undefined ? null : OWN_MARK.exec(own)
@@ -3482,12 +3486,13 @@ export const register: Register = (on, options) => {
     if (marked) await taskTurnStarted($, marked, e.turnId)
     // Any mark makes a turn read-only, also one whose prompt a reload forgot: that only refuses more.
     // Every other prompt the plugin submitted is read-only too: its words come from another agent
-    // or a call (an update, a question, a submission, a cancel, an interview's answers), never
-    // from the developer. A typed prompt after it means that turn is over (one prompt runs at a
-    // time); an empty continuation keeps the state it had.
+    // or a call (an update, a question, a submission, a cancel, a teammate's interview answers),
+    // never from the developer. Only the developer's own answers to this session's call_me keep
+    // normal permissions (submitOwn says so). A typed prompt after it means that turn is over (one
+    // prompt runs at a time); an empty continuation keeps the state it had.
     const anyMark = CALL_TASK_MARK.test(e.text)
     if (!e.agentId && (mark || anyMark)) scope.startTurn(e.turnId)
-    else if (!e.agentId && own !== undefined) scope.startTurn(e.turnId, false)
+    else if (!e.agentId && ownPrompt !== undefined && !ownPrompt.developerAnswers) scope.startTurn(e.turnId, false)
     else if (!e.agentId && e.text.trim()) scope.endTurn()
     // A new turn of this session: what an earlier one waited on is over.
     if (!e.agentId && e.text.trim()) {
