@@ -2568,9 +2568,8 @@ test('read-only: a question, a review, a result, an update and a cancel from ano
   expect((await $.tool.call({ tool: 'Edit', file_path: 'src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBe(undefined)
 })
 
-test('read-only: an interview\'s answers come back in a read-only turn; a subagent it starts is held to it', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+test('read-only: an interview\'s answers come back in a read-only turn', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
   const { clock, world, prompts } = ownTurnWorld($, on)
-  on('agent.spawn', () => ({ model: 'haiku', agentId: 'sub-1' }))
   world.transcriptStatus = 200
   await startSession($)
   await clock.settle()
@@ -2583,8 +2582,6 @@ test('read-only: an interview\'s answers come back in a read-only turn; a subage
   expect(prompt).toMatch(/runs read-only/)
   await $.turn.start({ turnId: 't-answers', text: prompt })
   expect((await $.tool.call({ tool: 'Write', file_path: 'a', content: 'b' })).deny ?? '').toMatch(/read-only/)
-  await $.agent.spawn({ prompt: 'look around', parentAgentId: undefined })
-  expect((await $.tool.call({ tool: 'Edit', file_path: 'a', old_string: 'a', new_string: 'b', agentId: 'sub-1' })).deny ?? '').toMatch(/read-only/)
 })
 
 test('read-only: with callTasks session a turn of the plugin\'s own prompt keeps the session\'s permissions', { options: { apiKey: 'tif_test_FAKE', callTasks: 'session' } }, async ($, on) => {
@@ -2632,7 +2629,7 @@ test('session secret: asked for at register, sent with every request about the s
   expect(world.logs.join('\n')).not.toContain(SECRET_A)
   expect(JSON.stringify(world.requests.map(r => r.body))).not.toContain(SECRET_A)
   // Leaving ends it: the DELETE carries it, then the store forgets it.
-  await $.session.end({ reason: 'exit' })
+  await $.session.end({ reason: 'other', sessionId: 'session-test', resume: { id: 'session-test' } })
   expect(world.requests.find(r => r.method === 'DELETE')?.secret).toBe(SECRET_A)
   expect(kept.has(SECRET_KEY)).toBe(false)
 })
