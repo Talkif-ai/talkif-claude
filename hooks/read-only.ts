@@ -16,6 +16,8 @@ const GIT_READ = new Set(['status', 'log', 'diff', 'show'])
 // extension (a program of its own), and `gh api` sends any request.
 const GH_NOUNS = new Set(['pr', 'issue', 'run', 'repo', 'release', 'workflow', 'label'])
 const GH_READ = new Set(['view', 'list'])
+// And two more that only read a pull request: its diff and its checks.
+const GH_PR_READ = new Set(['diff', 'checks'])
 
 // Flags of an allowed command that run a program, write or open a browser. Words are
 // judged with their quotes removed (`"--pre=sh"` is --pre=sh to the program).
@@ -55,8 +57,11 @@ const segmentIsReadOnly = (segment: string): boolean => {
   if (cmd === 'rg') return !words.some(rgRefuses)
   // `git -c …` / `git --git-dir …` before the subcommand can run a configured program.
   if (cmd === 'git') return sub !== undefined && GIT_READ.has(sub) && !words.some(gitRefuses)
-  // gh <noun> view|list (gh pr view 12, gh run list): never gh api, an alias or an extension.
-  if (cmd === 'gh') return sub !== undefined && GH_NOUNS.has(sub) && third !== undefined && GH_READ.has(third) && !words.some(ghRefuses)
+  // gh <noun> view|list (gh pr view 12, gh run list), gh pr diff|checks: never gh api, an alias or an extension.
+  if (cmd === 'gh') {
+    const reads = third !== undefined && (GH_READ.has(third) || (sub === 'pr' && GH_PR_READ.has(third)))
+    return sub !== undefined && GH_NOUNS.has(sub) && reads && !words.some(ghRefuses)
+  }
   return false
 }
 

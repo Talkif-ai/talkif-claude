@@ -36,13 +36,13 @@ test('call tasks: readers pass, anything that changes is refused', async () => {
 })
 
 test('call tasks: a reader\'s flags that run a program, write or open a browser are refused', async () => {
-  for (const ok of ['git log --pretty=oneline -3', 'git diff --no-ext-diff --no-textconv', 'git show --stat HEAD', 'git log --oneline -- src', 'rg -uu --json foo', 'rg -w foo', 'gh run list -L 5', 'gh issue view 3 --comments', 'gh release list -R acme/app', 'grep -o foo a.txt']) {
+  for (const ok of ['git log --pretty=oneline -3', 'git diff --no-ext-diff --no-textconv', 'git show --stat HEAD', 'git log --oneline -- src', 'rg -uu --json foo', 'rg -w foo', 'gh run list -L 5', 'gh pr diff 12', 'gh pr checks 12', 'gh issue view 3 --comments', 'gh release list -R acme/app', 'grep -o foo a.txt']) {
     expect(isReadOnlyCommand(ok)).toBe(true)
   }
   for (const bad of [
     'rg --hostname-bin=/tmp/x foo', 'rg --pre-glob "*" --pre sh foo', 'rg "--pre=sh" foo', "rg --pr''e=sh foo", 'rg -z foo', 'rg -uz foo', 'rg --search-zip foo',
     'git diff --ext-diff', 'git diff --ext', 'git show --textconv HEAD', 'git log -p --textc', 'git diff --output=x', 'git diff --outp=x', 'git log --show-signature', 'git log --format=%H %G?',
-    'gh pr view 12 --web', 'gh pr list -w', 'gh issue view 3 -cw', 'gh api list', 'gh api repos/x', 'gh myext view', 'gh alias list', 'gh secret list', 'gh pr checkout 12',
+    'gh pr view 12 --web', 'gh pr list -w', 'gh issue view 3 -cw', 'gh api list', 'gh api repos/x', 'gh myext view', 'gh alias list', 'gh secret list', 'gh pr checkout 12', 'gh pr diff 12 --web', 'gh issue diff 3',
   ]) {
     expect(isReadOnlyCommand(bad)).toBe(false)
   }
@@ -2597,6 +2597,31 @@ test('read-only: a teammate\'s interview answers come back read-only; the develo
   expect((await $.tool.call({ tool: 'Bash', command: 'git push' })).deny).toBe(undefined)
 })
 
+test('read-only: the developer\'s own unanswered call_me keeps normal permissions; a teammate\'s runs read-only', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const { clock, world, prompts } = ownTurnWorld($, on)
+  await startSession($)
+  await clock.settle()
+  const edit = () => $.tool.call({ tool: 'Edit', file_path: 'src/a.ts', old_string: 'a', new_string: 'b' })
+  expect((await $.tool.call({ tool: callMeTool, questions: ['Keep the old page?'], to: 'ömer' })).isError).toBeFalsy()
+  world.deliver({ requestId: 'end-1', callId: 'call-ring', messages: [], kind: 'call_ended', status: 'no-answer' })
+  await clock.settle()
+  const teammate = prompts.at(-1) ?? ''
+  expect(teammate).toMatch(/Nobody answered/)
+  expect(teammate).toMatch(/runs read-only/)
+  await $.turn.start({ turnId: 't-teammate', text: teammate })
+  expect((await edit()).deny ?? '').toMatch(/read-only/)
+  await $.turn.complete({ answer: 'ok', durationMs: 1_000, isAborted: false, turnId: 't-teammate', reason: 'answer' })
+  await clock.advance(20 * 60_000)
+  expect((await $.tool.call({ tool: callMeTool, questions: ['Start the run now?'] })).isError).toBeFalsy()
+  world.deliver({ requestId: 'end-2', callId: 'call-ring', messages: [], kind: 'call_ended', status: 'no-answer' })
+  await clock.settle()
+  const own = prompts.at(-1) ?? ''
+  expect(own).toMatch(/Nobody answered/)
+  expect(own).not.toMatch(/read-only/)
+  await $.turn.start({ turnId: 't-own', text: own })
+  expect((await edit()).deny).toBe(undefined)
+})
+
 test('read-only: with callTasks session a turn of the plugin\'s own prompt keeps the session\'s permissions', { options: { apiKey: 'tif_test_FAKE', callTasks: 'session' } }, async ($, on) => {
   const { clock, world, prompts } = ownTurnWorld($, on)
   await startSession($)
@@ -2664,17 +2689,16 @@ test('session secret: a reload registers again with the kept secret; an older Ta
   for (const r of polls) expect(r.secret).toBe(undefined)
 })
 
-test('session secret: refused for its secret, the session is forgotten and registers again without it', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+test('session secret: one refusal right after a registration is retried with the same secret; the session stays', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
   const clock = mock.clock(on)
-  const kept = memoryStore(on, { [SECRET_KEY]: SECRET_A })
+  const kept = memoryStore(on)
   const world = fakeTalkif(on)
   world.consent = true
   world.registerAnswer = { sessionSecret: SECRET_A }
-  let refuseOnce = true
+  let refusals = 1
   world.extra = (method, path) => {
-    if (refuseOnce && method === 'GET' && path === '/session-bridge/bridge-1/next') {
-      refuseOnce = false
-      world.registerAnswer = { sessionSecret: SECRET_B }
+    if (refusals > 0 && method === 'GET' && path === '/session-bridge/bridge-1/next') {
+      refusals -= 1
       return fakeJson(401, { code: 'session_secret_required' })
     }
     return undefined
@@ -2682,14 +2706,46 @@ test('session secret: refused for its secret, the session is forgotten and regis
   on('prompt.submit', () => ({ drop: 'captured by the test' }))
   await startSession($)
   await clock.settle()
-  await clock.advance(5_000)
+  await clock.advance(1_500)
   const registers = world.requests.filter(r => r.path === '/session-bridge' && r.method === 'POST')
-  expect(registers.length).toBe(2)
-  // The second registration no longer sends the refused secret, and keeps the new one.
-  expect(registers[1]?.secret).toBe(undefined)
-  expect(kept.get(SECRET_KEY)).toBe(SECRET_B)
-  expect(world.requests.filter(r => r.path === '/session-bridge/bridge-1/next').at(-1)?.secret).toBe(SECRET_B)
-  // Not a refused key: the bridge is not paused.
+  expect(registers.length).toBe(1)
+  const polls = world.requests.filter(r => r.path === '/session-bridge/bridge-1/next')
+  expect(polls.length).toBeGreaterThanOrEqual(2)
+  for (const p of polls) expect(p.secret).toBe(SECRET_A)
+  expect(kept.get(SECRET_KEY)).toBe(SECRET_A)
+})
+
+test('session secret: refused twice, the session is forgotten and registers again only after a backoff, once per step', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const kept = memoryStore(on, { [SECRET_KEY]: SECRET_A })
+  const world = fakeTalkif(on)
+  world.consent = true
+  world.registerAnswer = { sessionSecret: SECRET_A }
+  // Every poll is refused for its secret.
+  world.extra = (method, path) => (method === 'GET' && path === '/session-bridge/bridge-1/next' ? fakeJson(401, { code: 'session_secret_required' }) : undefined)
+  on('prompt.submit', () => ({ drop: 'captured by the test' }))
+  const registers = () => world.requests.filter(r => r.path === '/session-bridge' && r.method === 'POST')
+  await startSession($)
+  await clock.settle()
+  expect(registers().length).toBe(1)
+  // The refusal, its retry a second later: forgotten, but no registration at once.
+  await clock.advance(1_100)
+  expect(kept.has(SECRET_KEY)).toBe(false)
+  expect(registers().length).toBe(1)
+  await clock.advance(500)
+  expect(registers().length).toBe(1)
+  // After the first backoff (2 s from the second refusal): one registration, without the refused secret.
+  await clock.advance(1_500)
+  expect(registers().length).toBe(2)
+  expect(registers()[1]?.secret).toBe(undefined)
+  // Refused again (and retried a second later): the next registration waits the longer backoff (4 s).
+  await clock.advance(4_700)
+  expect(registers().length).toBe(2)
+  await clock.advance(300)
+  expect(registers().length).toBe(3)
+  // At most one registration per backoff step over a longer stretch.
+  await clock.advance(60_000)
+  expect(registers().length).toBeLessThanOrEqual(7)
   expect(world.logs.join('\n')).not.toMatch(/API key was refused/)
 })
 

@@ -577,11 +577,12 @@ async function callEnded($: EngineInterface, turn: BridgeTurn) {
           armed.callee
             ? `Try ${armed.callee} again later, or ask the developer in the terminal.`
             : `Ask them in the terminal instead. call_me is paused until ${new Date(quietUntil).toISOString().slice(11, 16)} UTC.`,
-          ownTurnRule(),
+          // The developer's own call_me keeps the session's permissions; a teammate's runs read-only.
+          armed.callee ? ownTurnRule() : '',
         ]
           .filter(Boolean)
           .join('\n'),
-      })
+      }, { developerAnswers: !armed.callee })
       return
     }
     const fetched = turn.transcript === undefined ? await interviewTranscript($, turn.callId, armed.callee) : { transcript }
@@ -647,12 +648,15 @@ function armGiveUp($: EngineInterface, armedAt: string) {
   giveUpTimer = $.clock.after(left, async () => {
     giveUpTimer = undefined
     if (!pending || pending.armedAt !== armedAt) return
+    const callee = pending.callee
     pending = undefined
     await savePending($)
     await refreshStatus($)
-    await submitOwn($, {
-      text: ['Talkif: the interview call did not finish within 30 minutes. The questions are still open; ask them in the terminal instead.', ownTurnRule()].filter(Boolean).join('\n'),
-    })
+    await submitOwn(
+      $,
+      { text: ['Talkif: the interview call did not finish within 30 minutes. The questions are still open; ask them in the terminal instead.', callee ? ownTurnRule() : ''].filter(Boolean).join('\n') },
+      { developerAnswers: !callee },
+    )
   })
 }
 
@@ -1004,6 +1008,7 @@ const turnPrompt = (messages: unknown[]): string =>
 // tied to the session id). Never logged, traced or shown.
 const SESSION_SECRET_HEADER = 'X-Talkif-Session-Secret'
 const SECRET_REQUIRED = 'session_secret_required'
+const SECRET_RETRY_MS = 1_000
 // base64url as Talkif sends it; anything else (a damaged store) is never put in a header.
 const isSessionSecret = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{20,200}$/.test(v)
 const secretStoreKey = async ($: EngineInterface, bridge: Bridge): Promise<string> =>
@@ -1044,22 +1049,30 @@ async function bridgeFetch($: EngineInterface, bridge: Bridge, path: string, met
   const { url } = await loadEnv($)
   const session = bridge.session
   const secret = bridge.secret
-  const res = await $.http.fetch(`${url}/api/v1/session-bridge${path}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${bridge.key}`,
-      'Content-Type': 'application/json',
-      'User-Agent': USER_AGENT,
-      ...(secret ? { [SESSION_SECRET_HEADER]: secret } : {}),
-    },
-    // Replies, events, recaps and briefings reach a call and the channel log: no secret goes out.
-    body: body === undefined ? undefined : JSON.stringify(redactBody(body)),
-  })
-  // Refused for its secret: forget the session, unless a newer registration replaced it meanwhile.
-  if (res.status === 401 && session !== undefined && errorCode(res.text) === SECRET_REQUIRED && bridge.session === session && bridge.secret === secret) {
-    await forgetSession($, bridge)
-  }
-  return res
+  const send = () =>
+    $.http.fetch(`${url}/api/v1/session-bridge${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${bridge.key}`,
+        'Content-Type': 'application/json',
+        'User-Agent': USER_AGENT,
+        ...(secret ? { [SESSION_SECRET_HEADER]: secret } : {}),
+      },
+      // Replies, events, recaps and briefings reach a call and the channel log: no secret goes out.
+      body: body === undefined ? undefined : JSON.stringify(redactBody(body)),
+    })
+  // Still this session and this secret: a newer registration may have replaced them meanwhile.
+  const current = (): boolean => session !== undefined && bridge.session === session && bridge.secret === secret
+  const refusedSecret = (r: { status: number; text: string }): boolean => r.status === 401 && errorCode(r.text) === SECRET_REQUIRED
+  const first = await send()
+  if (!refusedSecret(first) || !current()) return first
+  // Right after a registration Talkif may still compare with the secret it replaced: once more,
+  // a moment later, with the same secret, before the session is given up.
+  await $.clock.sleep(SECRET_RETRY_MS)
+  if (!current()) return first
+  const again = await send()
+  if (refusedSecret(again) && current()) await forgetSession($, bridge)
+  return again
 }
 
 // "repo (branch)" of the session's working directory, so the agent can tell sessions apart.
@@ -2365,7 +2378,9 @@ async function bridgePoll($: EngineInterface, bridge: Bridge) {
       // Expired (and Talkif ended its lead): register again next round.
       await forgetSession($, bridge)
     } else if (res.status === 401 && errorCode(res.text) === SECRET_REQUIRED) {
-      // Not this session's secret: bridgeFetch forgot it, so the next round registers again.
+      // Refused twice for its secret (bridgeFetch forgot the session): a failure like any other,
+      // so the registration that follows waits out the backoff and comes at most once per step.
+      throw new Error('session secret refused')
     } else if (res.status === 200) {
       const body: unknown = JSON.parse(res.text)
       if (isRecord(body) && body.kind === 'call_ended' && typeof body.requestId === 'string') {
@@ -2668,7 +2683,8 @@ const autoRings: number[] = []
 const talkifTurns = new Set<string>()
 // The texts of this plugin's own prompts, until their turn starts.
 // The plugin's own prompts until their turn starts, oldest first, with when each was submitted.
-// developerAnswers: the developer's own answers on a call this session rang them for; its turn keeps normal permissions.
+// developerAnswers: the outcome of a call_me this session rang the developer themselves for (their answers,
+// or that nobody answered); its turn keeps normal permissions.
 type OwnPrompt = { text: string; at: number; developerAnswers?: boolean }
 const talkifTexts: OwnPrompt[] = []
 const OWN_PROMPTS_KEEP = 20
