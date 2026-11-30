@@ -3076,6 +3076,8 @@ export const register: Register = (on, options) => {
   // files or runs more than a reader is refused here, before Claude Code's own
   // permission check. Subagents the task starts are held to the same.
   // Refusing only, never allowing: a pass goes on to the normal permission path.
+  const pathsUnder = (dir: string | undefined, glob: string | undefined): string[] =>
+    [dir, glob, dir && glob ? `${dir}/${glob}` : undefined].filter((p): p is string => p !== undefined && p !== '')
   const inCallTask = (agentId: string | undefined): boolean => callTasks === 'read-only' && scope.covers(agentId)
   const callTaskDenial = (e: ToolCallInput): string | undefined => {
     if (!inCallTask(e.agentId)) return undefined
@@ -3084,6 +3086,10 @@ export const register: Register = (on, options) => {
     if (e.tool === 'Agent') return readOnlyDenial({ tool: e.tool, remote: e.isolation === 'remote' })
     if (e.tool === 'Read') return readOnlyDenial({ tool: e.tool, paths: [e.file_path] })
     if (e.tool === 'LSP') return readOnlyDenial({ tool: e.tool, paths: [e.filePath] })
+    // Grep's pattern is a regex over the text, not a path. A folder and a glob are judged
+    // apart and joined (path ~/.config with glob gcloud/* names a credential folder).
+    if (e.tool === 'Grep') return readOnlyDenial({ tool: e.tool, paths: pathsUnder(e.path, e.glob) })
+    if (e.tool === 'Glob') return readOnlyDenial({ tool: e.tool, paths: pathsUnder(e.path, e.pattern) })
     return readOnlyDenial({ tool: e.tool })
   }
   // A subagent a call task starts runs read-only too: in the foreground, never as a

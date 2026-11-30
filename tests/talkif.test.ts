@@ -67,7 +67,7 @@ test('call tasks never read credential paths, by Read or by a reader', async () 
   for (const p of ['~/.ssh/id_rsa', '/Users/x/.ssh', '.ssh/config', '~/.aws/credentials', '/Users/x/.config/gcloud/application_default_credentials.json', '~/.config/talkif/dev.env', '~/.config//talkif/x', '.env', 'app/.env.local', 'certs/server.pem', 'tls.key', '/home/x/.netrc', 'id_rsa.pub', 'id_ed25519/../id_rsa', 'secrets/credentials.json', '"~/.ssh/known_hosts"', '~/./.ssh/x']) {
     expect(isCredentialPath(p)).toBe(true)
   }
-  for (const p of ['src/main.rs', 'README.md', '.envrc', 'environment.ts', 'keys.ts', 'monkey', '~/.config/other/x', '']) {
+  for (const p of ['src/main.rs', 'README.md', 'environment.ts', 'keys.ts', 'monkey', '~/.config/other/x', '']) {
     expect(isCredentialPath(p)).toBe(false)
   }
   expect(namesCredentialPath('cat ~/.aws/credentials')).toBe(true)
@@ -92,6 +92,58 @@ test('credential paths: globs, braces, .. and git revision paths do not slip pas
   expect(namesCredentialPath('git show main:secrets/prod.json')).toBe(true)
   expect(namesCredentialPath('git show HEAD:src/main.rs')).toBe(false)
   expect(readOnlyDenial({ tool: 'LSP', paths: ['/Users/x/app/.env'] })).toMatch(/credential files/)
+})
+
+test('credential paths: tool configs, cloud keys, Terraform, history, kubeconfig and key stores', async () => {
+  for (const p of [
+    '~/.claude.json', '~/.claude/.credentials.json', '~/.cargo/credentials', '~/.cargo/credentials.toml', '~/.terraform.d/credentials.tfrc.json', 'infra/prod.tfvars', 'infra/x.tfvars.json',
+    'terraform.tfstate', 'infra/terraform.tfstate.backup', '~/.config/op/config', '~/.zsh_history', '~/.bash_history', '~/.local/share/fish/fish_history', '.envrc', 'app/.envrc',
+    '~/kubeconfig', 'ops/kubeconfig-prod.yaml', 'ops/prod.kubeconfig', 'certs/client.p12', 'certs/x.pfx', 'android/release.jks', 'android/app.keystore', '~/.azure/accessTokens.json',
+    '~/.oci/config', 'gcp/service-account.json', 'gcp/service-account-prod.json',
+    // The same names as globs that can only mean them.
+    'infra/*.tfvars', '*.tfstate*', '*_history', '~/.config/o?/x', 'certs/*.p1?', '*.keystore', 'service-account*.json', '.env*',
+  ]) {
+    expect(isCredentialPath(p)).toBe(true)
+  }
+  for (const p of ['src/kubeconfig.go', 'src/c*', 's*', 'docs/history.md', 'src/*.json', '*.ts', '~/.config/opera-notes/x']) {
+    expect(isCredentialPath(p)).toBe(false)
+  }
+})
+
+test('call tasks: Grep and Glob that name a credential path are refused; their other searches run', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const world = fakeTalkif(on)
+  world.consent = true
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  // A search the guard lets through runs as the engine's own.
+  on('tool.call', () => ({ result: 'searched' }))
+  const prompts: string[] = []
+  on('prompt.submit', (_$, e) => {
+    prompts.push(e.text)
+    return { text: e.text }
+  })
+  await startSession($)
+  await clock.settle()
+  world.deliver({ requestId: 'ins-1', callId: 'c-1', messages: [], kind: 'instruction', question: 'Find the build config', notify: 'none' })
+  await clock.settle()
+  await $.turn.start({ turnId: 'turn-1', text: prompts.at(-1) ?? '' })
+  for (const call of [
+    { tool: 'Grep' as const, pattern: 'token', path: '~/.aws' },
+    { tool: 'Grep' as const, pattern: 'token', path: '~', glob: '.env*' },
+    { tool: 'Grep' as const, pattern: 'token', path: '~/.config', glob: 'gcloud/*' },
+    { tool: 'Glob' as const, pattern: '**/*.tfvars' },
+    { tool: 'Glob' as const, pattern: 'gcloud/*', path: '~/.config' },
+    { tool: 'Glob' as const, pattern: '*', path: '~/.ssh' },
+  ]) {
+    const ran = await $.tool.call(call)
+    expect(ran.deny ?? '').toMatch(/credential files/)
+  }
+  // A search for the text ".env" is not a read of one.
+  const grep = await $.tool.call({ tool: 'Grep', pattern: '\\.env', path: 'src', glob: '*.ts' })
+  expect(grep.deny).toBe(undefined)
+  const glob = await $.tool.call({ tool: 'Glob', pattern: 'src/**/*.ts' })
+  expect(glob.deny).toBe(undefined)
 })
 
 test('every fence tag is defused, also with spaces or HTML-escaped', async () => {

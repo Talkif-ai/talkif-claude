@@ -7,7 +7,7 @@
 // refused, and quotes are taken off a word before it is judged.
 
 // Tools that only read, or only touch the session's own task list.
-const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'LSP', 'NotebookRead', 'ToolSearch', 'TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet'])
+const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LSP', 'ToolSearch', 'TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet'])
 
 // Plain readers: none of their flags runs a program, writes a file or goes to the network.
 const READERS = new Set(['ls', 'cat', 'head', 'tail', 'grep', 'pwd', 'wc'])
@@ -65,9 +65,20 @@ const segmentIsReadOnly = (segment: string): boolean => {
 // effort, so these are not read at all. Matched on the path as written (the
 // command's words, the tool's path argument): `~`, absolute and relative alike,
 // `..` resolved, and shell globs and braces judged by what they could match.
-// `secrets/` is a common name for a folder of local secret values.
-const CREDENTIAL_DIR = /(?:^|\/)(?:\.ssh|\.aws|\.kube|\.docker|\.gnupg|secrets|\.config\/(?:gcloud|talkif|gh))(?:\/|$)/i
-const CREDENTIAL_FILE = /^(?:\.env(?:\..*)?|.+\.env|\.netrc|\.git-credentials|\.npmrc|\.pypirc|id_(?:rsa|dsa|ecdsa|ed25519).*|credentials\.json|.+\.pem|.+\.key)$/i
+// `secrets/` is a common name for a folder of local secret values. Shell history files
+// hold tokens typed on a command line; Terraform state and variables hold provider secrets.
+const CREDENTIAL_DIR = /(?:^|\/)(?:\.ssh|\.aws|\.kube|\.docker|\.gnupg|\.azure|\.oci|\.terraform\.d|secrets|\.config\/(?:gcloud|talkif|gh|op))(?:\/|$)/i
+const CREDENTIAL_FILE = new RegExp(
+  '^(?:' +
+    [
+      '\\.env(?:\\..*)?', '.+\\.env', '\\.envrc', '\\.netrc', '\\.git-credentials', '\\.npmrc', '\\.pypirc', 'id_(?:rsa|dsa|ecdsa|ed25519).*',
+      'credentials(?:\\.json|\\.toml)?', '\\.credentials\\.json', '\\.claude\\.json', 'service-account.*\\.json',
+      '.+\\.pem', '.+\\.key', '.+\\.(?:p12|pfx|jks|keystore)', 'kubeconfig(?:[-_][^.]*)?(?:\\.ya?ml)?', '.+\\.kubeconfig',
+      '.+\\.tfvars(?:\\.json)?', '.+\\.tfstate(?:\\.backup)?', '.*_history', '\\.z?history',
+    ].join('|') +
+    ')$',
+  'i',
+)
 
 // `a/b/../c` → `a/c`, `./` and `//` dropped; a leading `..` stays.
 const normalizePath = (path: string): string => {
@@ -92,9 +103,15 @@ const isLiteralCredentialPath = (clean: string): boolean => {
 // (`*`, `*.json`) is generic and passes, as `grep -r` does; one that matches only
 // credential names (`.*`, `id_*`, `*.p?m`) refuses the word.
 const GLOB = /[*?[]/
-const CREDENTIAL_NAMES = ['.ssh', '.aws', '.kube', '.docker', '.gnupg', 'secrets', '.env', '.env.local', 'prod.env', '.netrc', '.git-credentials', '.npmrc', '.pypirc', 'id_rsa', 'id_ed25519', 'credentials.json', 'server.pem', 'server.key']
-const CONFIG_NAMES = ['gcloud', 'talkif', 'gh']
-const ORDINARY_NAMES = ['zq9', ...['json', 'ts', 'tsx', 'js', 'mjs', 'md', 'yaml', 'yml', 'txt', 'rs', 'py', 'toml', 'log', 'sql', 'sh', 'lock', 'html', 'css'].map(ext => `zq9.${ext}`)]
+const CREDENTIAL_NAMES = [
+  '.ssh', '.aws', '.kube', '.docker', '.gnupg', '.azure', '.oci', '.terraform.d', 'secrets', '.env', '.env.local', 'prod.env', '.envrc', '.netrc', '.git-credentials', '.npmrc', '.pypirc',
+  'id_rsa', 'id_ed25519', 'credentials', 'credentials.toml', 'credentials.json', '.credentials.json', '.claude.json', 'service-account.json', 'service-account-prod.json',
+  'server.pem', 'server.key', 'cert.p12', 'cert.pfx', 'app.jks', 'app.keystore', 'kubeconfig', 'prod.kubeconfig', 'prod.tfvars', 'prod.tfvars.json', 'terraform.tfstate',
+  'terraform.tfstate.backup', '.zsh_history', '.bash_history', 'fish_history', '.history',
+]
+const CONFIG_NAMES = ['gcloud', 'talkif', 'gh', 'op']
+// One-letter names make a glob that only fixes the first letter (`c*`, `s*`) generic.
+const ORDINARY_NAMES = ['zq9', ...'abcdefghijklmnopqrstuvwxyz'.split(''), ...['json', 'ts', 'tsx', 'js', 'mjs', 'md', 'yaml', 'yml', 'txt', 'rs', 'py', 'toml', 'log', 'sql', 'sh', 'lock', 'html', 'css'].map(ext => `zq9.${ext}`)]
 const MAX_EXPANSIONS = 64
 
 // `{a,b}` and `{a..c}` / `{1..3}` as the shell expands them; an unbalanced or
@@ -258,7 +275,7 @@ const readsOnly = (call: GuardedCall): boolean => {
 export const readOnlyDenial = (call: GuardedCall): string | undefined => {
   if (readsCredential(call)) {
     return (
-      `${call.tool} was not run: this task came from a phone call, and credential files (~/.ssh, ~/.aws, ~/.config/gcloud, ~/.config/talkif, .env files, keys, .netrc, credentials.json) are never read during one. ` +
+      `${call.tool} was not run: this task came from a phone call, and credential files (~/.ssh, ~/.aws, cloud and tool configs, .env and .envrc files, keys and certificates, kubeconfig, Terraform state and variables, shell history, credentials files) are never read during one. ` +
       'Do not try another way to read it. Say which file you would check and why, so the developer can look in the terminal.'
     )
   }
