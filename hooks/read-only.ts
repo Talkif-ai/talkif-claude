@@ -275,13 +275,13 @@ const readsOnly = (call: GuardedCall): boolean => {
 export const readOnlyDenial = (call: GuardedCall): string | undefined => {
   if (readsCredential(call)) {
     return (
-      `${call.tool} was not run: this task came from a phone call, and credential files (~/.ssh, ~/.aws, cloud and tool configs, .env and .envrc files, keys and certificates, kubeconfig, Terraform state and variables, shell history, credentials files) are never read during one. ` +
+      `${call.tool} was not run: this turn came from Talkif (a phone call or another agent), and credential files (~/.ssh, ~/.aws, cloud and tool configs, .env and .envrc files, keys and certificates, kubeconfig, Terraform state and variables, shell history, credentials files) are never read in such a turn. ` +
       'Do not try another way to read it. Say which file you would check and why, so the developer can look in the terminal.'
     )
   }
   if (readsOnly(call)) return undefined
   return (
-    `${call.tool} was not run: this task came from a phone call and runs read-only (Talkif option callTasks: read-only). ` +
+    `${call.tool} was not run: this turn came from Talkif (a phone call or another agent) and runs read-only (Talkif option callTasks: read-only). ` +
     'Only reading tools work, in the foreground. Do not try another way to make the change. Finish the task with what you found ' +
     'and say exactly what you would change, so the developer can approve it in the terminal.'
   )
@@ -293,9 +293,14 @@ export const readOnlyDenial = (call: GuardedCall): string | undefined => {
  * after the turn ends, as a background one outlives it. A subagent started before
  * the call task, by the developer, or by another agent outside it is never covered,
  * even while a call task runs in the same session.
+ *
+ * A turn the plugin started with a prompt of its own that came from no call (another
+ * agent's update, question, submission or cancel; an interview's answers) is covered
+ * the same way, but is not a call task's turn: turnId() leaves it out.
  */
 export class CallTaskScope {
   private turn: string | undefined
+  private fromCall = false
   // Started by a call task: covered for good.
   private readonly covered = new Set<string>()
   // Started outside a call task: never covered.
@@ -307,16 +312,21 @@ export class CallTaskScope {
 
   /** The call task's turn of the session, if one runs. */
   turnId(): string | undefined {
-    return this.turn
+    return this.fromCall ? this.turn : undefined
   }
 
-  startTurn(turnId: string): void {
+  /** A covered turn starts: a call task's (fromCall), or another prompt of the plugin's. */
+  startTurn(turnId: string, fromCall = true): void {
     this.turn = turnId
+    this.fromCall = fromCall
   }
 
   /** The turn ended (turnId) or a typed prompt replaced it (no id). */
   endTurn(turnId?: string): void {
-    if (turnId === undefined || this.turn === turnId) this.turn = undefined
+    if (turnId === undefined || this.turn === turnId) {
+      this.turn = undefined
+      this.fromCall = false
+    }
   }
 
   /** Whether a tool call or spawn in this loop (undefined: the session's own) is covered. */

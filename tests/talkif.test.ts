@@ -405,6 +405,21 @@ test('call tasks: only the task\'s own turn and the agents it starts are read-on
   expect(scope.covers('later')).toBe(false)
 })
 
+test('call tasks: a turn of the plugin\'s own prompt is covered, but is no call task\'s turn', async () => {
+  const scope = new CallTaskScope()
+  scope.startTurn('t1', false)
+  expect(scope.covers(undefined)).toBe(true)
+  expect(scope.turnId()).toBe(undefined)
+  const spawned = scope.spawnStarted(undefined)
+  expect(spawned).toBe(true)
+  scope.spawnSettled(spawned, 'own-agent')
+  scope.endTurn('t1')
+  expect(scope.covers(undefined)).toBe(false)
+  expect(scope.covers('own-agent')).toBe(true)
+  scope.startTurn('t2')
+  expect(scope.turnId()).toBe('t2')
+})
+
 test('the asker\'s name is one short, plain line', async () => {
   expect(askerName('Ada Lovelace')).toBe('Ada Lovelace')
   expect(askerName('  Zoë   O\'Brien-Ünal ')).toBe('Zoë O\'Brien-Ünal')
@@ -2484,4 +2499,103 @@ test('send results: only "nobody by that name" is handed on, answered in the sha
   expect(sendAnswer({ isError: true }, { delivered: true, text: 'ok' })).toEqual({ result: 'ok' })
   expect(listedNames({ sections: [{ rows: [{ name: ' Main ' }, { id: 'a1' }] }, 'x'] })).toEqual(new Set(['main']))
   expect(listedNames('a listing')).toEqual(new Set())
+})
+
+// ---- 0.31.8: every turn the plugin starts runs read-only ----
+
+const ownTurnWorld = ($: Engine, on: On) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const world = fakeTalkif(on)
+  world.consent = true
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  // A tool the guard lets through runs as the engine's own.
+  on('tool.call', () => ({ result: 'ran' }))
+  const prompts: string[] = []
+  on('prompt.submit', (_$, e) => {
+    if (e.origin.kind === 'plugin') prompts.push(e.text)
+    return { text: e.text }
+  })
+  return { clock, world, prompts }
+}
+const SENDER_CARD = { taskId: 'task-5', role: 'sender', state: 'waiting_answer', with: 'ios session', goal: 'Fix the login screen', doneWhen: 'it signs in', autonomy: 'ask_first', review: true, round: 0, chainDepth: 1, expiresAt: '2026-10-31T00:00:00Z' }
+const callMeTool: `mcp__${string}__${string}` = 'mcp__talkif__call_me'
+const answerTool: `mcp__${string}__${string}` = 'mcp__talkif__talkif_answer'
+
+test('read-only: a question, a review, a result, an update and a cancel from another agent all run read-only; the task tools still work', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const { clock, world, prompts } = ownTurnWorld($, on)
+  await startSession($)
+  await clock.settle()
+  const refused = async () => {
+    expect((await $.tool.call({ tool: 'Edit', file_path: 'src/a.ts', old_string: 'a', new_string: 'b' })).deny ?? '').toMatch(/read-only/)
+    expect((await $.tool.call({ tool: 'Bash', command: 'git push' })).deny ?? '').toMatch(/read-only/)
+    expect((await $.tool.call({ tool: callMeTool, questions: ['Which one?'] })).deny ?? '').toMatch(/read-only/)
+    expect((await $.tool.call({ tool: 'SendMessage', to: 'ios session', message: 'x' })).deny ?? '').toMatch(/read-only/)
+    // Reading still works.
+    expect((await $.tool.call({ tool: 'Read', file_path: 'src/a.ts' })).deny).toBe(undefined)
+  }
+  const turns: { turnId: string; item: Record<string, unknown> }[] = [
+    { turnId: 't-question', item: { requestId: 'task-5', callId: 'c-1', messages: [], kind: 'question', task: { ...SENDER_CARD, question: 'Which branch?' } } },
+    { turnId: 't-review', item: { requestId: 'task-5', callId: 'c-2', messages: [], kind: 'review', task: { ...SENDER_CARD, state: 'submitted', submission: { summary: 'Done', evidence: ['PR 12'], notVerified: [] } } } },
+    { turnId: 't-result', item: { requestId: 'task-5', callId: 'c-3', messages: [], kind: 'result', task: { ...SENDER_CARD, state: 'declined', outcome: 'declined', reason: 'no' } } },
+    { turnId: 't-message', item: { requestId: 'm-1', callId: 'c-4', messages: [], kind: 'message', question: 'Halfway there.' } },
+    { turnId: 't-cancel', item: { requestId: 'task-6', callId: 'c-5', messages: [], kind: 'cancel', task: { ...SENDER_CARD, taskId: 'task-6', role: 'receiver', state: 'cancelled' } } },
+  ]
+  for (const { turnId, item } of turns) {
+    world.deliver(item)
+    await clock.settle()
+    const prompt = prompts.at(-1) ?? ''
+    // None of them carries a task mark: only being the plugin's own prompt makes the turn read-only.
+    expect(prompt).not.toMatch(/\[call-(instruction|transcript):/)
+    expect(prompt).toMatch(/runs read-only/)
+    await $.turn.start({ turnId, text: prompt })
+    await refused()
+    if (turnId === 't-question') {
+      // What the prompt tells it to do still works.
+      expect(prompt).toMatch(/talkif_answer/)
+      expect(prompt).not.toMatch(/call_me when they are away/)
+      const answered = await $.tool.call({ tool: answerTool, taskId: 'task-5', text: 'main' })
+      expect(answered.deny).toBe(undefined)
+      expect(answered.isError).toBeFalsy()
+    }
+    if (turnId === 't-review') expect(prompt).toMatch(/git log, git diff, git show or gh pr view/)
+    await $.turn.complete({ answer: 'ok', durationMs: 1_000, isAborted: false, turnId, reason: 'answer' })
+    await clock.settle()
+  }
+  // The developer's own turn afterwards keeps the session's permissions.
+  await $.turn.start({ turnId: 't-typed', text: 'fix the login screen' })
+  expect((await $.tool.call({ tool: 'Edit', file_path: 'src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBe(undefined)
+})
+
+test('read-only: an interview\'s answers come back in a read-only turn; a subagent it starts is held to it', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const { clock, world, prompts } = ownTurnWorld($, on)
+  on('agent.spawn', () => ({ model: 'haiku', agentId: 'sub-1' }))
+  world.transcriptStatus = 200
+  await startSession($)
+  await clock.settle()
+  const rang = await $.tool.call({ tool: callMeTool, questions: ['Ship it?'] })
+  expect(rang.isError).toBeFalsy()
+  world.deliver({ requestId: 'end-1', callId: 'call-ring', messages: [], kind: 'call_ended', status: 'completed', transcript: 'Human: yes, ship it' })
+  await clock.settle()
+  const prompt = prompts.at(-1) ?? ''
+  expect(prompt).toMatch(/interview call call-ring/)
+  expect(prompt).toMatch(/runs read-only/)
+  await $.turn.start({ turnId: 't-answers', text: prompt })
+  expect((await $.tool.call({ tool: 'Write', file_path: 'a', content: 'b' })).deny ?? '').toMatch(/read-only/)
+  await $.agent.spawn({ prompt: 'look around', parentAgentId: undefined })
+  expect((await $.tool.call({ tool: 'Edit', file_path: 'a', old_string: 'a', new_string: 'b', agentId: 'sub-1' })).deny ?? '').toMatch(/read-only/)
+})
+
+test('read-only: with callTasks session a turn of the plugin\'s own prompt keeps the session\'s permissions', { options: { apiKey: 'tif_test_FAKE', callTasks: 'session' } }, async ($, on) => {
+  const { clock, world, prompts } = ownTurnWorld($, on)
+  await startSession($)
+  await clock.settle()
+  world.deliver({ requestId: 'task-5', callId: 'c-1', messages: [], kind: 'question', task: { ...SENDER_CARD, question: 'Which branch?' } })
+  await clock.settle()
+  const prompt = prompts.at(-1) ?? ''
+  expect(prompt).not.toMatch(/runs read-only/)
+  expect(prompt).toMatch(/call_me when they are away/)
+  await $.turn.start({ turnId: 't-question', text: prompt })
+  expect((await $.tool.call({ tool: 'Edit', file_path: 'src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBe(undefined)
 })
