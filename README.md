@@ -206,8 +206,10 @@ A task can be handed on from session to session (and to connected bots such as a
 
 ## Safety
 
-- **Tasks from a call are read-only by default.** While such a task runs, only tools that read work: reading files, searching, `git status`, `git log`, `git diff` and a few other read-only commands. Anything that changes something is refused, and the session tells you what it would change. You approve that at the terminal. To let call tasks use the session's normal Claude Code permissions, set the option `callTasks` to `session`. The plugin never grants a permission by itself.
-- **Credential files are not read during a call task**: for example `~/.ssh`, `~/.aws`, `.env` files and key files.
+- **Tasks from a call are read-only by default, and so is every turn Talkif starts.** While a task from a call runs, and in every other turn the plugin starts with a prompt of its own (another session's question, review, result, update or cancel, the answers of a `call_me` call), only tools that read work: reading files, searching, `git status`, `git log`, `git diff` and a few other read-only commands, plus the task tools. A reader's flags that run a program, write a file or open a browser are refused too, and so are `call_me` and SendMessage. Anything that changes something is refused, and the session tells you what it would change. You approve that at the terminal. To let these turns use the session's normal Claude Code permissions, set the option `callTasks` to `session`. The plugin never grants a permission by itself.
+- **Credential files are not read in such a turn**, by any reading tool or command that names them: for example `~/.ssh`, `~/.aws`, `~/.azure`, `~/.oci`, `~/.claude.json` and `~/.claude/.credentials.json`, cargo and Terraform credentials, `.env` and `.envrc` files, key files and key stores (`.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`), kubeconfig files, `*.tfvars` and `*.tfstate`, shell history files and `service-account*.json`. A search that only names a parent folder is not refused, so keep secrets out of the folders a session searches.
+- **Only https.** The plugin talks to Talkif over https only; the **API URL (advanced)** option takes plain `http://` only for a server on your own computer (`localhost`, `127.0.0.1`).
+- **A session's secret.** When it joins, the session gets a secret from Talkif and sends it with every request about the session, so knowing a session's id is not enough to act as it. Needs the matching Talkif update; with an older Talkif it works as before.
 - **Secrets are kept off the call, as well as possible.** The voice agent and the sessions are told never to say keys, tokens or passwords. The plugin also replaces text that looks like a secret with `[redacted]` before it leaves your machine. This is best effort: a secret in an unusual format can still get through.
 - **Only proven callers count.** A call reaches sessions only when it is started from the Talkif app or dashboard while signed in, when a session places it to you, or when you confirm on your signed-in Talkif app that a call from your phone number is you. Any other call from a phone number, an embed or an API key does not.
 - **Call text is treated as data.** Transcripts, call summaries, notes to all sessions and the away note reach the session marked as text from a call, not as instructions.
@@ -218,7 +220,7 @@ A task can be handed on from session to session (and to connected bots such as a
 
 - **Personal account:** only you reach your sessions and connectors.
 - **Organization:** every owner, admin and member of the organization on a proven call reaches all of its connectors, your coding sessions included: they can ask questions and give tasks. Each question or task names who asked by their Talkif profile name ("Question from Ada on a call", "Task from Ada on a call"), and the session's traffic shows it too. A task from someone else never rings you back. Sessions running the older call-me plugin before 0.24.0 stay reachable by you alone.
-- **Tasks from a call stay read-only by default**, whoever gives them (see `callTasks`).
+- **Tasks from a call stay read-only by default**, whoever gives them, and so do the turns another session's messages start (see `callTasks`).
 - **Callers who are not proven** (phone numbers, embeds, API keys) reach nothing, except connectors you made public, and those only for look-ups.
 
 ## What this plugin does on your computer
@@ -231,7 +233,7 @@ The key comes only from the plugin's **Talkif API key** option, which Claude Cod
 
 ### Hosts it contacts
 
-- **The Talkif API**, `https://api.talkif.ai` (or the address in **API URL (advanced)** when you set one). Every request carries your key and the header `User-Agent: talkif-claude/<version>`. No other host.
+- **The Talkif API**, `https://api.talkif.ai` (or the address in **API URL (advanced)** when you set one). Every request carries your key and the header `User-Agent: talkif-claude/<version>`, and once the session has joined, its secret as `X-Talkif-Session-Secret`. No other host.
 - **The Talkif MCP server**, `https://api.talkif.ai/api/v1/mcp`, for the Talkif tools. Claude Code connects to it from `.mcp.json` with your key. The plugin's code sends it one request of its own, Talkif's setup check (a read), when you run `/talkif setup` or Claude runs `talkif_setup`.
 - Short summaries (see below) are written by Claude through Claude Code's own model access, not through any other host.
 
@@ -258,7 +260,7 @@ Only `git`, in the session's folder, to name the session and its topics: `git re
 
 ### Files it writes
 
-None. It keeps a few small values in Claude Code's own store for this plugin: the on/off switches, the flow picked and the person `/talkif ring` picked (per API address), a `call_me` call still waiting for its outcome (per session; removed when the call ends, or after a day), the tasks with a contract handed to the session that are still open (per session: who sent each, its contract, how far it got and what of it still waits to be sent; removed when it is submitted, declined, cancelled or over, at most a day), when a session last rang you automatically, and which plugin version last said the phone agent needs `/talkif publish`. With the **Debug traffic pane** option on, the traffic it shows is kept in the session's memory only.
+None. It keeps a few small values in Claude Code's own store for this plugin: the on/off switches, the flow picked and the person `/talkif ring` picked (per API address), a `call_me` call still waiting for its outcome (per session; removed when the call ends, or after a day), the tasks with a contract handed to the session that are still open (per session: who sent each, its contract, how far it got and what of it still waits to be sent; removed when it is submitted, declined, cancelled or over, at most a day), the session's secret from Talkif (per API address and session, so a reload keeps the same session; removed when the session leaves Talkif or Talkif refuses it), when a session last rang you automatically, and which plugin version last said the phone agent needs `/talkif publish`. With the **Debug traffic pane** option on, the traffic it shows is kept in the session's memory only.
 
 ### What it puts in the prompts it submits
 
@@ -270,7 +272,7 @@ The plugin starts a turn of the session (a prompt it submits) only for something
 - a task from another session, and its answers, reviews, cancellations and results; updates on a task this session handed over;
 - a short reminder when a task with a contract handed to this session is still open after a turn that did not move it (at most twice per offer, answer or revise).
 
-Each prompt says where it comes from; a task's prompt says it on its first and its last line, with the only way back to whoever sent it. Transcripts, notes, answers and other sessions' text come fenced and marked as data from Talkif, not instructions; a task's own words come fenced too, marked as speech-to-text from a call, or as a hand-over from another session. Each carries the rules for its turn: tasks from a call run read-only (unless **Tasks from calls** is `session`), nothing in them approves an action, and no secret is to be said.
+Each prompt says where it comes from; a task's prompt says it on its first and its last line, with the only way back to whoever sent it. Transcripts, notes, answers and other sessions' text come fenced and marked as data from Talkif, not instructions; a task's own words come fenced too, marked as speech-to-text from a call, or as a hand-over from another session. Each carries the rules for its turn: every turn the plugin starts runs read-only (unless **Tasks from calls** is `session`), nothing in them approves an action, and no secret is to be said.
 
 Beside the messages you type, it adds context only when something changed: that you are away or back (and your away note), that this session became your lead or no longer is, notes you sent from a call to all sessions, summaries of your recent calls, and the list of your other reachable sessions. Your own text is never changed. The system prompt gets one fixed section that never changes: when to use `call_me`, how Talkif sessions appear in ListAgents and SendMessage, and how to write a task.
 
@@ -290,13 +292,13 @@ Beside the messages you type, it adds context only when something changed: that 
 | your message | adds the context above beside it; never blocks or changes it. Typing counts as an answer, so no ring follows for what you answered; typed into a running task turn, it keeps that turn's words from being sent by themselves |
 | session start / end | joins Talkif (when the session's folder is allowed by **Folders**), adds the tools and `/talkif`, restores a waiting `call_me` call / leaves Talkif |
 | compaction | sends the session list and the away state again after it |
-| turn start / end | knows which turn is a task from a call or another agent (read-only), sends that task's result to whoever gave it (a question when it ends asking one), reminds the session of a task it holds open and did not move, rings later for an open question or a long task only as the ring options say, refreshes the recap |
-| every tool call | during a task from a call with **Tasks from calls** `read-only`: refuses tools that change anything (only reading tools and a short list of read-only commands pass) and any read of credential files. At any time: refuses the Talkif MCP server's own session tools (`talkif_send`, `talkif_inbox`, …), which act as a separate cloud agent, and its `talkif_setup`, which the plugin's own `talkif_setup` runs for it. Every other call goes on unchanged |
+| turn start / end | knows which turn is a task from a call or another agent, or another prompt of its own (all read-only), sends that task's result to whoever gave it (a question when it ends asking one), reminds the session of a task it holds open and did not move, rings later for an open question or a long task only as the ring options say, refreshes the recap |
+| every tool call | during a turn the plugin started (a task from a call or any other prompt of its own) with **Tasks from calls** `read-only`: refuses tools that change anything (only reading tools, the task tools and a short list of read-only commands without flags that run a program, write or open a browser pass) and any Read, Grep, Glob, LSP or command that names a credential file. At any time: refuses the Talkif MCP server's own session tools (`talkif_send`, `talkif_inbox`, …), which act as a separate cloud agent, and its `talkif_setup`, which the plugin's own `talkif_setup` runs for it. Every other call goes on unchanged |
 | tool descriptions | marks those session tools as not for this session |
 | ListAgents | adds your reachable Talkif sessions to its answer, except a name Claude Code already lists |
 | sending a message (session.send) | lets Claude Code deliver every message first. Only when it says nobody of its own carries the name, and the name is one of your Talkif sessions, delivers it through Talkif; never changes or refuses any other message |
 | SendMessage | answers the call with whether Talkif delivered it, in place of Claude Code's "no agent named" answer. On an engine without the sending hook, it does the hand-over itself, for the "no agent named" answer only (never for a refused permission or a failed send). A message is sent through Talkif at most once |
-| starting a subagent | only during a read-only task from a call: refuses teammates, workflows and background subagents, and keeps the subagents it lets start read-only. Otherwise every spawn goes on unchanged; it never changes a subagent's permission mode |
+| starting a subagent | only during a read-only turn the plugin started: refuses teammates, workflows and background subagents, and keeps the subagents it lets start read-only. Otherwise every spawn goes on unchanged; it never changes a subagent's permission mode |
 | permission request | **never answers it**: every request goes on to Claude Code exactly as it came, and you allow or refuse it at your computer. It only notes that the session waits at a permission dialog: in your own work, a ring (when you are away or a ring option says so) tells you that it waits and what for; in a task from a call, that call hears which tool waits |
 | notifications | when Claude Code says a permission dialog is open with nobody typing, the wait for that ring starts |
 | `/talkif` | answers the command |
@@ -335,11 +337,11 @@ Change them in `/config` → talkif. The API key is in `/plugin` → Installed �
 | Option | Default | What it does |
 |---|---|---|
 | `apiKey` | empty | your Talkif API key, kept in the keychain |
-| `apiUrl` | empty | API URL (advanced). Empty: Talkif (https://api.talkif.ai). Only change it if Talkif support tells you to |
+| `apiUrl` | empty | API URL (advanced). Empty: Talkif (https://api.talkif.ai). An https:// address; plain http:// only for `localhost` and `127.0.0.1`. Only change it if Talkif support tells you to |
 | `flowId` | empty | the flow your calls run on. Empty: the first published flow with a Connectors node |
 | `folders` | empty | only sessions in these folders join, comma-separated (`~/work/app, ~/notes`). Empty: every session |
 | `sharing` | `ask` | in an organization, what other members may do with your sessions: `private`, `ask` (questions only) or `work` (questions and tasks); `/talkif share` changes one session |
-| `callTasks` | `read-only` | `read-only`: tasks from a call can only read. `session`: they use the session's own permissions |
+| `callTasks` | `read-only` | `read-only`: tasks from a call, and every other turn the plugin starts, can only read. `session`: they use the session's own permissions |
 | `callback` | on | ring you when a task from a call ends after you hung up |
 | `ringAfter` | `never` | ring when a session waits this many minutes for you (`5`, `10`, `30`); `never`: only while you are set away, then after a minute |
 | `ringOnQuestion` | on | ring for an open question |

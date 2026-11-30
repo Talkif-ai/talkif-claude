@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.31.8 — 2026-11-30
+
+- **Every turn Talkif starts runs read-only.** Not only a task from a call: a question, a review, a result, an update or a cancel from another session, and the answers of a `call_me` call now run read-only too (option `callTasks`, default `read-only`), with their subagents. The task tools still work, so a review can still be answered with `talkif_review` and a question with `talkif_answer`; `call_me` and SendMessage are refused there, and a question only you can answer is left for you in the terminal. With `callTasks: session` nothing changes.
+- **Read-only commands stay read-only.** A reader's flags that run a program, write a file or open a browser are refused in such a turn (for example `git diff --ext-diff` and `--textconv`, `git log --show-signature`, `rg --hostname-bin` and `-z`, any `--output`, `gh … --web`). `gh` passes only for `view` and `list` of pr, issue, run, repo, release, workflow and label; `gh api` never. `git log --pretty=…` is no longer refused by mistake.
+- **More credential files are never read in such a turn**, and a Grep or Glob that names one is refused like Read: `~/.claude.json` and `~/.claude/.credentials.json`, cargo and Terraform credentials, `*.tfvars` and `*.tfstate`, `~/.config/op`, `~/.azure`, `~/.oci`, shell history files, `.envrc`, kubeconfig files, key stores (`.p12`, `.pfx`, `.jks`, `.keystore`) and `service-account*.json`.
+- **https only.** The API URL option takes an https:// address; plain http:// only for `localhost` and `127.0.0.1`, for local development. Anything else is a setup problem that says to use https.
+- **Each session has its own secret.** When a session joins, Talkif gives it a secret, and every request about the session carries it, so knowing a session's id is not enough to act as it. It is kept in Claude Code's store for the plugin so a reload keeps the same session, and removed when the session leaves. Needs the matching Talkif update; an older Talkif works as before.
+
 ## 0.31.7 — 2026-11-21
 
 - **Your flow sets the talking style.** When your agent's own prompt describes how it should talk (warmer, by your name, with a little humour), the phone agent follows it; without one it stays direct and businesslike as before. Short reactions such as "hmm" are fine inside a reply that says something; a reply that is only "Mm-hm" is still never given.

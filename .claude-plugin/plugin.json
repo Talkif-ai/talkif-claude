@@ -1,6 +1,6 @@
 {
   "name": "talkif",
-  "version": "0.31.7",
+  "version": "0.31.8",
   "description": "Talkif for Claude Code: the Talkif API as tools, your sessions reachable by voice through the Talkif app, tasks between sessions, and calls that ring you when a session needs you.",
   "types": "./types/index.d.ts",
   "userConfig": {
@@ -79,7 +79,7 @@
     "callTasks": {
       "type": "string",
       "title": "Tasks from calls",
-      "description": "read-only: while a task given on a call runs, tools that change anything are refused and the session reports what it would change. session: the session's own Claude Code permissions apply. The plugin never grants a permission in either mode.",
+      "description": "read-only: while a task given on a call runs, and in every other turn Talkif starts (another session's messages, a call's answers), tools that change anything are refused and the session reports what it would change. session: the session's own Claude Code permissions apply. The plugin never grants a permission in either mode.",
       "options": [
         "read-only",
         "session"
