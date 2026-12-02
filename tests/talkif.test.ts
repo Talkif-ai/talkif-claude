@@ -35,6 +35,19 @@ test('call tasks: readers pass, anything that changes is refused', async () => {
   expect(readOnlyDenial({ tool: 'Agent', remote: true })).toMatch(/read-only/)
 })
 
+test('call tasks: a reader\'s flags that run a program, write or open a browser are refused', async () => {
+  for (const ok of ['git log --pretty=oneline -3', 'git diff --no-ext-diff --no-textconv', 'git show --stat HEAD', 'git log --oneline -- src', 'rg -uu --json foo', 'rg -w foo', 'gh run list -L 5', 'gh pr diff 12', 'gh pr checks 12', 'gh issue view 3 --comments', 'gh release list -R acme/app', 'grep -o foo a.txt']) {
+    expect(isReadOnlyCommand(ok)).toBe(true)
+  }
+  for (const bad of [
+    'rg --hostname-bin=/tmp/x foo', 'rg --pre-glob "*" --pre sh foo', 'rg "--pre=sh" foo', "rg --pr''e=sh foo", 'rg -z foo', 'rg -uz foo', 'rg --search-zip foo',
+    'git diff --ext-diff', 'git diff --ext', 'git show --textconv HEAD', 'git log -p --textc', 'git diff --output=x', 'git diff --outp=x', 'git log --show-signature', 'git log --format=%H %G?',
+    'gh pr view 12 --web', 'gh pr list -w', 'gh issue view 3 -cw', 'gh api list', 'gh api repos/x', 'gh myext view', 'gh alias list', 'gh secret list', 'gh pr checkout 12', 'gh pr diff 12 --web', 'gh issue diff 3',
+  ]) {
+    expect(isReadOnlyCommand(bad)).toBe(false)
+  }
+})
+
 test('secrets never leave in a bridge body', async () => {
   const text = [
     'key sk-ant-api03-FAKEFAKEFAKEFAKEFAKE and ghp_FAKEFAKEFAKEFAKEFAKEFAKE',
@@ -54,7 +67,7 @@ test('call tasks never read credential paths, by Read or by a reader', async () 
   for (const p of ['~/.ssh/id_rsa', '/Users/x/.ssh', '.ssh/config', '~/.aws/credentials', '/Users/x/.config/gcloud/application_default_credentials.json', '~/.config/talkif/dev.env', '~/.config//talkif/x', '.env', 'app/.env.local', 'certs/server.pem', 'tls.key', '/home/x/.netrc', 'id_rsa.pub', 'id_ed25519/../id_rsa', 'secrets/credentials.json', '"~/.ssh/known_hosts"', '~/./.ssh/x']) {
     expect(isCredentialPath(p)).toBe(true)
   }
-  for (const p of ['src/main.rs', 'README.md', '.envrc', 'environment.ts', 'keys.ts', 'monkey', '~/.config/other/x', '']) {
+  for (const p of ['src/main.rs', 'README.md', 'environment.ts', 'keys.ts', 'monkey', '~/.config/other/x', '']) {
     expect(isCredentialPath(p)).toBe(false)
   }
   expect(namesCredentialPath('cat ~/.aws/credentials')).toBe(true)
@@ -79,6 +92,58 @@ test('credential paths: globs, braces, .. and git revision paths do not slip pas
   expect(namesCredentialPath('git show main:secrets/prod.json')).toBe(true)
   expect(namesCredentialPath('git show HEAD:src/main.rs')).toBe(false)
   expect(readOnlyDenial({ tool: 'LSP', paths: ['/Users/x/app/.env'] })).toMatch(/credential files/)
+})
+
+test('credential paths: tool configs, cloud keys, Terraform, history, kubeconfig and key stores', async () => {
+  for (const p of [
+    '~/.claude.json', '~/.claude/.credentials.json', '~/.cargo/credentials', '~/.cargo/credentials.toml', '~/.terraform.d/credentials.tfrc.json', 'infra/prod.tfvars', 'infra/x.tfvars.json',
+    'terraform.tfstate', 'infra/terraform.tfstate.backup', '~/.config/op/config', '~/.zsh_history', '~/.bash_history', '~/.local/share/fish/fish_history', '.envrc', 'app/.envrc',
+    '~/kubeconfig', 'ops/kubeconfig-prod.yaml', 'ops/prod.kubeconfig', 'certs/client.p12', 'certs/x.pfx', 'android/release.jks', 'android/app.keystore', '~/.azure/accessTokens.json',
+    '~/.oci/config', 'gcp/service-account.json', 'gcp/service-account-prod.json',
+    // The same names as globs that can only mean them.
+    'infra/*.tfvars', '*.tfstate*', '*_history', '~/.config/o?/x', 'certs/*.p1?', '*.keystore', 'service-account*.json', '.env*',
+  ]) {
+    expect(isCredentialPath(p)).toBe(true)
+  }
+  for (const p of ['src/kubeconfig.go', 'src/c*', 's*', 'docs/history.md', 'src/*.json', '*.ts', '~/.config/opera-notes/x']) {
+    expect(isCredentialPath(p)).toBe(false)
+  }
+})
+
+test('call tasks: Grep and Glob that name a credential path are refused; their other searches run', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const world = fakeTalkif(on)
+  world.consent = true
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  // A search the guard lets through runs as the engine's own.
+  on('tool.call', () => ({ result: 'searched' }))
+  const prompts: string[] = []
+  on('prompt.submit', (_$, e) => {
+    prompts.push(e.text)
+    return { text: e.text }
+  })
+  await startSession($)
+  await clock.settle()
+  world.deliver({ requestId: 'ins-1', callId: 'c-1', messages: [], kind: 'instruction', question: 'Find the build config', notify: 'none' })
+  await clock.settle()
+  await $.turn.start({ turnId: 'turn-1', text: prompts.at(-1) ?? '' })
+  for (const call of [
+    { tool: 'Grep' as const, pattern: 'token', path: '~/.aws' },
+    { tool: 'Grep' as const, pattern: 'token', path: '~', glob: '.env*' },
+    { tool: 'Grep' as const, pattern: 'token', path: '~/.config', glob: 'gcloud/*' },
+    { tool: 'Glob' as const, pattern: '**/*.tfvars' },
+    { tool: 'Glob' as const, pattern: 'gcloud/*', path: '~/.config' },
+    { tool: 'Glob' as const, pattern: '*', path: '~/.ssh' },
+  ]) {
+    const ran = await $.tool.call(call)
+    expect(ran.deny ?? '').toMatch(/credential files/)
+  }
+  // A search for the text ".env" is not a read of one.
+  const grep = await $.tool.call({ tool: 'Grep', pattern: '\\.env', path: 'src', glob: '*.ts' })
+  expect(grep.deny).toBe(undefined)
+  const glob = await $.tool.call({ tool: 'Glob', pattern: 'src/**/*.ts' })
+  expect(glob.deny).toBe(undefined)
 })
 
 test('every fence tag is defused, also with spaces or HTML-escaped', async () => {
@@ -111,10 +176,10 @@ test('setup: the key comes from the apiKey option only; the URL is the apiUrl op
   expect(DEFAULT_API_URL).toBe('https://api.talkif.ai')
   const custom = resolveCredentials({ apiKey: 'k1', apiUrl: ' https://api.example.test/ ' })
   expect(custom.ok && custom.credentials.url).toBe('https://api.example.test')
-  // Not an http(s) address: a setup problem, never a silent fallback.
+  // Not an https:// address: a setup problem, never a silent fallback.
   const bad = resolveCredentials({ apiKey: 'k1', apiUrl: 'api.example.test' })
   expect(bad.ok).toBe(false)
-  if (!bad.ok) expect(bad.problem.reason).toMatch(/not an http/)
+  if (!bad.ok) expect(bad.problem.reason).toMatch(/not an https/)
   // No key in the option: nothing else on the machine is read for one.
   expect(resolveCredentials({ apiKey: '  ', apiUrl: '' })).toEqual({ ok: false, problem: NO_KEY_PROBLEM })
 })
@@ -340,6 +405,21 @@ test('call tasks: only the task\'s own turn and the agents it starts are read-on
   expect(scope.covers('later')).toBe(false)
 })
 
+test('call tasks: a turn of the plugin\'s own prompt is covered, but is no call task\'s turn', async () => {
+  const scope = new CallTaskScope()
+  scope.startTurn('t1', false)
+  expect(scope.covers(undefined)).toBe(true)
+  expect(scope.turnId()).toBe(undefined)
+  const spawned = scope.spawnStarted(undefined)
+  expect(spawned).toBe(true)
+  scope.spawnSettled(spawned, 'own-agent')
+  scope.endTurn('t1')
+  expect(scope.covers(undefined)).toBe(false)
+  expect(scope.covers('own-agent')).toBe(true)
+  scope.startTurn('t2')
+  expect(scope.turnId()).toBe('t2')
+})
+
 test('the asker\'s name is one short, plain line', async () => {
   expect(askerName('Ada Lovelace')).toBe('Ada Lovelace')
   expect(askerName('  Zoë   O\'Brien-Ünal ')).toBe('Zoë O\'Brien-Ünal')
@@ -381,8 +461,8 @@ function fakeTalkif(on: On) {
     sendsEnds: true,
     // More fields of the register answer (a newer Talkif's, e.g. lead).
     registerAnswer: {} as Record<string, unknown>,
-    // Every request after registering: method, path and body.
-    requests: [] as { method: string; path: string; body: unknown }[],
+    // Every request after registering: method, path, body and the session secret it carried.
+    requests: [] as { method: string; path: string; body: unknown; secret?: string }[],
     // GET /calls/{id}/transcript: the status it answers with.
     transcriptStatus: 403,
     // $.tool.register refuses every tool (a hand-added server named "talkif" owns the names).
@@ -407,7 +487,7 @@ function fakeTalkif(on: On) {
     if (world.offline) throw new Error('getaddrinfo ENOTFOUND api.talkif.ai')
     const path = new URL(e.url).pathname.replace(/^\/api\/v1/, '')
     const method = e.init?.method ?? 'GET'
-    world.requests.push({ method, path, body: typeof e.init?.body === 'string' ? JSON.parse(e.init.body) : undefined })
+    world.requests.push({ method, path, body: typeof e.init?.body === 'string' ? JSON.parse(e.init.body) : undefined, secret: e.init?.headers?.['X-Talkif-Session-Secret'] })
     const extra = world.extra?.(method, path, typeof e.init?.body === 'string' ? JSON.parse(e.init.body) : undefined)
     if (extra !== undefined) return extra
     if (path === '/session-bridge' && method === 'POST') {
@@ -917,6 +997,24 @@ test('a wrong API URL option is never echoed, and a key pasted there is called o
   expect(p.reason).toMatch(/holds an API key/)
   expect(p.next).toMatch(/revoke it/)
   expect(badUrlProblem('ftp://x').reason).not.toContain('ftp://x')
+})
+
+test('the API URL option takes https:// only; plain http:// only for this computer', async () => {
+  const url = (apiUrl: string) => {
+    const r = resolveCredentials({ apiKey: 'k1', apiUrl })
+    return r.ok ? r.credentials.url : undefined
+  }
+  expect(url('https://api.example.test:8443/')).toBe('https://api.example.test:8443')
+  expect(url('http://localhost:5001')).toBe('http://localhost:5001')
+  expect(url('http://127.0.0.1:8080/')).toBe('http://127.0.0.1:8080')
+  expect(url('http://localhost')).toBe('http://localhost')
+  for (const bad of ['http://api.example.test', 'http://localhost.example.test', 'http://localhost@example.test', 'http://127.0.0.1.example.test', 'https://user:pw@api.example.test', 'HTTP://example.test']) {
+    expect(url(bad)).toBe(undefined)
+  }
+  const plain = badUrlProblem('http://api.example.test')
+  expect(plain.reason + plain.next).not.toContain('api.example.test')
+  expect(plain.reason).toMatch(/plain http:\/\//)
+  expect(plain.next).toMatch(/https:\/\//)
 })
 
 import { IDLE_PROMPT, folderLabel, fallbackRecap } from '../hooks/register'
@@ -2401,4 +2499,268 @@ test('send results: only "nobody by that name" is handed on, answered in the sha
   expect(sendAnswer({ isError: true }, { delivered: true, text: 'ok' })).toEqual({ result: 'ok' })
   expect(listedNames({ sections: [{ rows: [{ name: ' Main ' }, { id: 'a1' }] }, 'x'] })).toEqual(new Set(['main']))
   expect(listedNames('a listing')).toEqual(new Set())
+})
+
+// ---- 0.31.8: every turn the plugin starts runs read-only ----
+
+const ownTurnWorld = ($: Engine, on: On) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const world = fakeTalkif(on)
+  world.consent = true
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  // A tool the guard lets through runs as the engine's own.
+  on('tool.call', () => ({ result: 'ran' }))
+  const prompts: string[] = []
+  on('prompt.submit', (_$, e) => {
+    if (e.origin.kind === 'plugin') prompts.push(e.text)
+    return { text: e.text }
+  })
+  return { clock, world, prompts }
+}
+const SENDER_CARD = { taskId: 'task-5', role: 'sender', state: 'waiting_answer', with: 'ios session', goal: 'Fix the login screen', doneWhen: 'it signs in', autonomy: 'ask_first', review: true, round: 0, chainDepth: 1, expiresAt: '2026-10-31T00:00:00Z' }
+const callMeTool: `mcp__${string}__${string}` = 'mcp__talkif__call_me'
+const answerTool: `mcp__${string}__${string}` = 'mcp__talkif__talkif_answer'
+
+test('read-only: a question, a review, a result, an update and a cancel from another agent all run read-only; the task tools still work', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const { clock, world, prompts } = ownTurnWorld($, on)
+  await startSession($)
+  await clock.settle()
+  const refused = async () => {
+    expect((await $.tool.call({ tool: 'Edit', file_path: 'src/a.ts', old_string: 'a', new_string: 'b' })).deny ?? '').toMatch(/read-only/)
+    expect((await $.tool.call({ tool: 'Bash', command: 'git push' })).deny ?? '').toMatch(/read-only/)
+    expect((await $.tool.call({ tool: callMeTool, questions: ['Which one?'] })).deny ?? '').toMatch(/read-only/)
+    expect((await $.tool.call({ tool: 'SendMessage', to: 'ios session', message: 'x' })).deny ?? '').toMatch(/read-only/)
+    // Reading still works.
+    expect((await $.tool.call({ tool: 'Read', file_path: 'src/a.ts' })).deny).toBe(undefined)
+  }
+  const turns: { turnId: string; item: Record<string, unknown> }[] = [
+    { turnId: 't-question', item: { requestId: 'task-5', callId: 'c-1', messages: [], kind: 'question', task: { ...SENDER_CARD, question: 'Which branch?' } } },
+    { turnId: 't-review', item: { requestId: 'task-5', callId: 'c-2', messages: [], kind: 'review', task: { ...SENDER_CARD, state: 'submitted', submission: { summary: 'Done', evidence: ['PR 12'], notVerified: [] } } } },
+    { turnId: 't-result', item: { requestId: 'task-5', callId: 'c-3', messages: [], kind: 'result', task: { ...SENDER_CARD, state: 'declined', outcome: 'declined', reason: 'no' } } },
+    { turnId: 't-message', item: { requestId: 'm-1', callId: 'c-4', messages: [], kind: 'message', question: 'Halfway there.' } },
+    { turnId: 't-cancel', item: { requestId: 'task-6', callId: 'c-5', messages: [], kind: 'cancel', task: { ...SENDER_CARD, taskId: 'task-6', role: 'receiver', state: 'cancelled' } } },
+  ]
+  for (const { turnId, item } of turns) {
+    world.deliver(item)
+    await clock.settle()
+    const prompt = prompts.at(-1) ?? ''
+    // None of them carries a task mark: only being the plugin's own prompt makes the turn read-only.
+    expect(prompt).not.toMatch(/\[call-(instruction|transcript):/)
+    expect(prompt).toMatch(/runs read-only/)
+    await $.turn.start({ turnId, text: prompt })
+    await refused()
+    if (turnId === 't-question') {
+      // What the prompt tells it to do still works.
+      expect(prompt).toMatch(/talkif_answer/)
+      expect(prompt).not.toMatch(/call_me when they are away/)
+      const answered = await $.tool.call({ tool: answerTool, taskId: 'task-5', text: 'main' })
+      expect(answered.deny).toBe(undefined)
+      expect(answered.isError).toBeFalsy()
+    }
+    if (turnId === 't-review') expect(prompt).toMatch(/git log, git diff, git show or gh pr view/)
+    await $.turn.complete({ answer: 'ok', durationMs: 1_000, isAborted: false, turnId, reason: 'answer' })
+    await clock.settle()
+  }
+  // The developer's own turn afterwards keeps the session's permissions.
+  await $.turn.start({ turnId: 't-typed', text: 'fix the login screen' })
+  expect((await $.tool.call({ tool: 'Edit', file_path: 'src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBe(undefined)
+})
+
+test('read-only: a teammate\'s interview answers come back read-only; the developer\'s own keep normal permissions', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const { clock, world, prompts } = ownTurnWorld($, on)
+  world.transcriptStatus = 200
+  await startSession($)
+  await clock.settle()
+  const edit = () => $.tool.call({ tool: 'Edit', file_path: 'src/a.ts', old_string: 'a', new_string: 'b' })
+  // A teammate's answers: their words, read-only.
+  expect((await $.tool.call({ tool: callMeTool, questions: ['Keep the old page?'], to: 'ömer' })).isError).toBeFalsy()
+  world.deliver({ requestId: 'end-1', callId: 'call-ring', messages: [], kind: 'call_ended', status: 'completed', transcript: 'Human: no' })
+  await clock.settle()
+  const teammate = prompts.at(-1) ?? ''
+  expect(teammate).toMatch(/interview call call-ring with Ömer/)
+  expect(teammate).toMatch(/runs read-only/)
+  await $.turn.start({ turnId: 't-teammate', text: teammate })
+  expect((await edit()).deny ?? '').toMatch(/read-only/)
+  await $.turn.complete({ answer: 'ok', durationMs: 1_000, isAborted: false, turnId: 't-teammate', reason: 'answer' })
+  await clock.advance(20 * 60_000)
+  // The developer's own answers to this session's questions: their decision, acted on as before.
+  expect((await $.tool.call({ tool: callMeTool, questions: ['Start the run now?'] })).isError).toBeFalsy()
+  world.deliver({ requestId: 'end-2', callId: 'call-ring', messages: [], kind: 'call_ended', status: 'completed', transcript: 'Human: yes, start it' })
+  await clock.settle()
+  const own = prompts.at(-1) ?? ''
+  expect(own).toMatch(/with the developer was answered/)
+  expect(own).not.toMatch(/read-only/)
+  await $.turn.start({ turnId: 't-own', text: own })
+  expect((await edit()).deny).toBe(undefined)
+  expect((await $.tool.call({ tool: 'Bash', command: 'git push' })).deny).toBe(undefined)
+})
+
+test('read-only: the developer\'s own unanswered call_me keeps normal permissions; a teammate\'s runs read-only', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const { clock, world, prompts } = ownTurnWorld($, on)
+  await startSession($)
+  await clock.settle()
+  const edit = () => $.tool.call({ tool: 'Edit', file_path: 'src/a.ts', old_string: 'a', new_string: 'b' })
+  expect((await $.tool.call({ tool: callMeTool, questions: ['Keep the old page?'], to: 'ömer' })).isError).toBeFalsy()
+  world.deliver({ requestId: 'end-1', callId: 'call-ring', messages: [], kind: 'call_ended', status: 'no-answer' })
+  await clock.settle()
+  const teammate = prompts.at(-1) ?? ''
+  expect(teammate).toMatch(/Nobody answered/)
+  expect(teammate).toMatch(/runs read-only/)
+  await $.turn.start({ turnId: 't-teammate', text: teammate })
+  expect((await edit()).deny ?? '').toMatch(/read-only/)
+  await $.turn.complete({ answer: 'ok', durationMs: 1_000, isAborted: false, turnId: 't-teammate', reason: 'answer' })
+  await clock.advance(20 * 60_000)
+  expect((await $.tool.call({ tool: callMeTool, questions: ['Start the run now?'] })).isError).toBeFalsy()
+  world.deliver({ requestId: 'end-2', callId: 'call-ring', messages: [], kind: 'call_ended', status: 'no-answer' })
+  await clock.settle()
+  const own = prompts.at(-1) ?? ''
+  expect(own).toMatch(/Nobody answered/)
+  expect(own).not.toMatch(/read-only/)
+  await $.turn.start({ turnId: 't-own', text: own })
+  expect((await edit()).deny).toBe(undefined)
+})
+
+test('read-only: with callTasks session a turn of the plugin\'s own prompt keeps the session\'s permissions', { options: { apiKey: 'tif_test_FAKE', callTasks: 'session' } }, async ($, on) => {
+  const { clock, world, prompts } = ownTurnWorld($, on)
+  await startSession($)
+  await clock.settle()
+  world.deliver({ requestId: 'task-5', callId: 'c-1', messages: [], kind: 'question', task: { ...SENDER_CARD, question: 'Which branch?' } })
+  await clock.settle()
+  const prompt = prompts.at(-1) ?? ''
+  expect(prompt).not.toMatch(/runs read-only/)
+  expect(prompt).toMatch(/call_me when they are away/)
+  await $.turn.start({ turnId: 't-question', text: prompt })
+  expect((await $.tool.call({ tool: 'Edit', file_path: 'src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBe(undefined)
+})
+
+// ---- 0.31.8: the session's secret ----
+
+const SECRET_A = 'c2VjcmV0LWEtMzItYnl0ZXMtb2YtcmFuZG9tLWRhdGEh'
+const SECRET_B = 'c2VjcmV0LWItMzItYnl0ZXMtb2YtcmFuZG9tLWRhdGEh'
+const SECRET_KEY = 'sessionSecret:https://api.talkif.ai:session-test:personal'
+
+test('session secret: asked for at register, sent with every request about the session, kept for a reload and cleared at the end', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const kept = memoryStore(on)
+  const world = fakeTalkif(on)
+  world.consent = true
+  world.registerAnswer = { sessionSecret: SECRET_A }
+  on('prompt.submit', () => ({ drop: 'captured by the test' }))
+  on('session.end', () => ({ sessionId: 'session-test' }))
+  await startSession($)
+  await clock.settle()
+  expect(world.registerBodies[0]).toMatchObject({ sessionSecret: true })
+  // The first registration has no secret to send.
+  expect(world.requests.find(r => r.path === '/session-bridge' && r.method === 'POST')?.secret).toBe(undefined)
+  expect(kept.get(SECRET_KEY)).toBe(SECRET_A)
+  // A ring names the session in its body: it carries the secret too, like every request after registering.
+  const rang = await $.tool.call({ tool: 'mcp__talkif__call_me' as `mcp__${string}__${string}`, questions: ['Ship it?'] })
+  expect(rang.isError).toBeFalsy()
+  await clock.settle()
+  const after = world.requests.filter(r => r.path.startsWith('/session-bridge/'))
+  expect(after.some(r => r.path === '/session-bridge/bridge-1/next')).toBe(true)
+  expect(after.some(r => r.path === '/session-bridge/calls')).toBe(true)
+  for (const r of after) expect(r.secret).toBe(SECRET_A)
+  // Never in a log line or a request body.
+  expect(world.logs.join('\n')).not.toContain(SECRET_A)
+  expect(JSON.stringify(world.requests.map(r => r.body))).not.toContain(SECRET_A)
+  // Leaving ends it: the DELETE carries it, then the store forgets it.
+  await $.session.end({ reason: 'other', sessionId: 'session-test', resume: { id: 'session-test' } })
+  expect(world.requests.find(r => r.method === 'DELETE')?.secret).toBe(SECRET_A)
+  expect(kept.has(SECRET_KEY)).toBe(false)
+})
+
+test('session secret: a reload registers again with the kept secret; an older Talkif that gives none works as before', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const kept = memoryStore(on, { [SECRET_KEY]: SECRET_A })
+  const world = fakeTalkif(on)
+  world.consent = true
+  on('prompt.submit', () => ({ drop: 'captured by the test' }))
+  await startSession($)
+  await clock.settle()
+  const register = world.requests.find(r => r.path === '/session-bridge' && r.method === 'POST')
+  expect(register?.secret).toBe(SECRET_A)
+  // This Talkif answered without a secret: none is sent or kept from now on.
+  expect(kept.has(SECRET_KEY)).toBe(false)
+  const polls = world.requests.filter(r => r.path === '/session-bridge/bridge-1/next')
+  expect(polls.length).toBeGreaterThan(0)
+  for (const r of polls) expect(r.secret).toBe(undefined)
+})
+
+test('session secret: one refusal right after a registration is retried with the same secret; the session stays', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const kept = memoryStore(on)
+  const world = fakeTalkif(on)
+  world.consent = true
+  world.registerAnswer = { sessionSecret: SECRET_A }
+  let refusals = 1
+  world.extra = (method, path) => {
+    if (refusals > 0 && method === 'GET' && path === '/session-bridge/bridge-1/next') {
+      refusals -= 1
+      return fakeJson(401, { code: 'session_secret_required' })
+    }
+    return undefined
+  }
+  on('prompt.submit', () => ({ drop: 'captured by the test' }))
+  await startSession($)
+  await clock.settle()
+  await clock.advance(1_500)
+  const registers = world.requests.filter(r => r.path === '/session-bridge' && r.method === 'POST')
+  expect(registers.length).toBe(1)
+  const polls = world.requests.filter(r => r.path === '/session-bridge/bridge-1/next')
+  expect(polls.length).toBeGreaterThanOrEqual(2)
+  for (const p of polls) expect(p.secret).toBe(SECRET_A)
+  expect(kept.get(SECRET_KEY)).toBe(SECRET_A)
+})
+
+test('session secret: refused twice, the session is forgotten and registers again only after a backoff, once per step', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const kept = memoryStore(on, { [SECRET_KEY]: SECRET_A })
+  const world = fakeTalkif(on)
+  world.consent = true
+  world.registerAnswer = { sessionSecret: SECRET_A }
+  // Every poll is refused for its secret.
+  world.extra = (method, path) => (method === 'GET' && path === '/session-bridge/bridge-1/next' ? fakeJson(401, { code: 'session_secret_required' }) : undefined)
+  on('prompt.submit', () => ({ drop: 'captured by the test' }))
+  const registers = () => world.requests.filter(r => r.path === '/session-bridge' && r.method === 'POST')
+  await startSession($)
+  await clock.settle()
+  expect(registers().length).toBe(1)
+  // The refusal, its retry a second later: forgotten, but no registration at once.
+  await clock.advance(1_100)
+  expect(kept.has(SECRET_KEY)).toBe(false)
+  expect(registers().length).toBe(1)
+  await clock.advance(500)
+  expect(registers().length).toBe(1)
+  // After the first backoff (2 s from the second refusal): one registration, without the refused secret.
+  await clock.advance(1_500)
+  expect(registers().length).toBe(2)
+  expect(registers()[1]?.secret).toBe(undefined)
+  // Refused again (and retried a second later): the next registration waits the longer backoff (4 s).
+  await clock.advance(4_700)
+  expect(registers().length).toBe(2)
+  await clock.advance(300)
+  expect(registers().length).toBe(3)
+  // At most one registration per backoff step over a longer stretch.
+  await clock.advance(60_000)
+  expect(registers().length).toBeLessThanOrEqual(7)
+  expect(world.logs.join('\n')).not.toMatch(/API key was refused/)
+})
+
+test('session secret: only a well-formed secret from the store goes into a header', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  memoryStore(on, { [SECRET_KEY]: 'x\r\nX-Other: 1' })
+  const world = fakeTalkif(on)
+  world.consent = true
+  on('prompt.submit', () => ({ drop: 'captured by the test' }))
+  await startSession($)
+  await clock.settle()
+  expect(world.requests.find(r => r.path === '/session-bridge' && r.method === 'POST')?.secret).toBe(undefined)
+})
+
+test('refusals: a session secret that did not match is not a refused key', () => {
+  expect(refusalReason(401, JSON.stringify({ code: 'session_secret_required' }))).toBe(undefined)
+  expect(refusalReason(401, JSON.stringify({ code: 'unauthorized' }))?.reason).toMatch(/refused/)
 })

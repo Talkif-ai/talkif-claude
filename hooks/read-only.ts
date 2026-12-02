@@ -2,16 +2,41 @@
 // read are let through. An allowlist, not a list of writers: a tool this file does
 // not know (an MCP tool, a publish, a message, a schedule) is refused too. A Bash
 // command passes only when every part of it is on a short list of read-only
-// commands; anything the list does not know (env prefixes, redirects,
-// substitutions, quoting) is refused.
+// commands, without a flag that makes it run a program, write or open a browser;
+// anything the list does not know (env prefixes, redirects, substitutions) is
+// refused, and quotes are taken off a word before it is judged.
 
 // Tools that only read, or only touch the session's own task list.
-const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'LSP', 'NotebookRead', 'ToolSearch', 'TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet'])
+const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LSP', 'ToolSearch', 'TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet'])
 
-// Plain readers. `rg --pre` runs a program per file, so it is refused below.
-const READERS = new Set(['ls', 'cat', 'head', 'tail', 'grep', 'rg', 'pwd', 'wc'])
+// Plain readers: none of their flags runs a program, writes a file or goes to the network.
+const READERS = new Set(['ls', 'cat', 'head', 'tail', 'grep', 'pwd', 'wc'])
 const GIT_READ = new Set(['status', 'log', 'diff', 'show'])
+// gh nouns whose view and list only read. Any other word there can be an alias or an
+// extension (a program of its own), and `gh api` sends any request.
+const GH_NOUNS = new Set(['pr', 'issue', 'run', 'repo', 'release', 'workflow', 'label'])
 const GH_READ = new Set(['view', 'list'])
+// And two more that only read a pull request: its diff and its checks.
+const GH_PR_READ = new Set(['diff', 'checks'])
+
+// Flags of an allowed command that run a program, write or open a browser. Words are
+// judged with their quotes removed (`"--pre=sh"` is --pre=sh to the program).
+// Every command: --output writes a file.
+const writesOutput = (word: string): boolean => word.startsWith('--output')
+// rg: --pre and --pre-glob run a program per file, --hostname-bin runs one, -z
+// (--search-zip, also inside a cluster such as -uz) runs decompression programs.
+const rgRefuses = (word: string): boolean => /^--(?:pre|pre-glob|hostname-bin|search-zip)(?:=|$)/.test(word) || /^-[A-Za-z]*z/.test(word)
+// git: --ext-diff and --textconv run configured programs, --show-signature and the %G
+// format placeholders run gpg, --output writes. git takes any unambiguous start of a long
+// option (--ext, --textc), so a flag that can be the start of one of these is refused.
+// --no-ext-diff and --no-textconv only turn them off and pass.
+const GIT_DENIED = ['--ext-diff', '--textconv', '--show-signature', '--output']
+const gitRefuses = (word: string): boolean => {
+  const name = word.split('=')[0] ?? word
+  return (name.length > 2 && name.startsWith('--') && GIT_DENIED.some(d => d.startsWith(name))) || word.includes('%G')
+}
+// gh: --web (-w, also inside a cluster) opens a browser.
+const ghRefuses = (word: string): boolean => word === '--web' || word.startsWith('--web=') || /^-[A-Za-z]*w/.test(word)
 
 // Harmless stderr redirects are dropped before the check; every other redirect,
 // substitution, background job or subshell refuses the whole command.
@@ -20,15 +45,23 @@ const UNSAFE = /[<>`&()$\n\r\\]/
 
 const segmentIsReadOnly = (segment: string): boolean => {
   if (UNSAFE.test(segment)) return false
-  const words = segment.trim().split(/\s+/).filter(Boolean)
+  const words = segment
+    .trim()
+    .split(/\s+/)
+    .map(w => w.replace(/["']/g, ''))
+    .filter(Boolean)
   const [cmd, sub, third] = words
   if (!cmd) return false
-  if (words.some(w => w.startsWith('--output') || w.startsWith('--pre'))) return false
+  if (words.some(writesOutput)) return false
   if (READERS.has(cmd)) return true
+  if (cmd === 'rg') return !words.some(rgRefuses)
   // `git -c …` / `git --git-dir …` before the subcommand can run a configured program.
-  if (cmd === 'git') return sub !== undefined && GIT_READ.has(sub)
-  // gh <noun> view|list (gh pr view 12, gh run list): never gh api or anything that writes.
-  if (cmd === 'gh') return sub !== undefined && /^[a-z-]+$/.test(sub) && third !== undefined && GH_READ.has(third)
+  if (cmd === 'git') return sub !== undefined && GIT_READ.has(sub) && !words.some(gitRefuses)
+  // gh <noun> view|list (gh pr view 12, gh run list), gh pr diff|checks: never gh api, an alias or an extension.
+  if (cmd === 'gh') {
+    const reads = third !== undefined && (GH_READ.has(third) || (sub === 'pr' && GH_PR_READ.has(third)))
+    return sub !== undefined && GH_NOUNS.has(sub) && reads && !words.some(ghRefuses)
+  }
   return false
 }
 
@@ -37,9 +70,20 @@ const segmentIsReadOnly = (segment: string): boolean => {
 // effort, so these are not read at all. Matched on the path as written (the
 // command's words, the tool's path argument): `~`, absolute and relative alike,
 // `..` resolved, and shell globs and braces judged by what they could match.
-// `secrets/` is a common name for a folder of local secret values.
-const CREDENTIAL_DIR = /(?:^|\/)(?:\.ssh|\.aws|\.kube|\.docker|\.gnupg|secrets|\.config\/(?:gcloud|talkif|gh))(?:\/|$)/i
-const CREDENTIAL_FILE = /^(?:\.env(?:\..*)?|.+\.env|\.netrc|\.git-credentials|\.npmrc|\.pypirc|id_(?:rsa|dsa|ecdsa|ed25519).*|credentials\.json|.+\.pem|.+\.key)$/i
+// `secrets/` is a common name for a folder of local secret values. Shell history files
+// hold tokens typed on a command line; Terraform state and variables hold provider secrets.
+const CREDENTIAL_DIR = /(?:^|\/)(?:\.ssh|\.aws|\.kube|\.docker|\.gnupg|\.azure|\.oci|\.terraform\.d|secrets|\.config\/(?:gcloud|talkif|gh|op))(?:\/|$)/i
+const CREDENTIAL_FILE = new RegExp(
+  '^(?:' +
+    [
+      '\\.env(?:\\..*)?', '.+\\.env', '\\.envrc', '\\.netrc', '\\.git-credentials', '\\.npmrc', '\\.pypirc', 'id_(?:rsa|dsa|ecdsa|ed25519).*',
+      'credentials(?:\\.json|\\.toml)?', '\\.credentials\\.json', '\\.claude\\.json', 'service-account.*\\.json',
+      '.+\\.pem', '.+\\.key', '.+\\.(?:p12|pfx|jks|keystore)', 'kubeconfig(?:[-_][^.]*)?(?:\\.ya?ml)?', '.+\\.kubeconfig',
+      '.+\\.tfvars(?:\\.json)?', '.+\\.tfstate(?:\\.backup)?', '.*_history', '\\.z?history',
+    ].join('|') +
+    ')$',
+  'i',
+)
 
 // `a/b/../c` → `a/c`, `./` and `//` dropped; a leading `..` stays.
 const normalizePath = (path: string): string => {
@@ -64,9 +108,15 @@ const isLiteralCredentialPath = (clean: string): boolean => {
 // (`*`, `*.json`) is generic and passes, as `grep -r` does; one that matches only
 // credential names (`.*`, `id_*`, `*.p?m`) refuses the word.
 const GLOB = /[*?[]/
-const CREDENTIAL_NAMES = ['.ssh', '.aws', '.kube', '.docker', '.gnupg', 'secrets', '.env', '.env.local', 'prod.env', '.netrc', '.git-credentials', '.npmrc', '.pypirc', 'id_rsa', 'id_ed25519', 'credentials.json', 'server.pem', 'server.key']
-const CONFIG_NAMES = ['gcloud', 'talkif', 'gh']
-const ORDINARY_NAMES = ['zq9', ...['json', 'ts', 'tsx', 'js', 'mjs', 'md', 'yaml', 'yml', 'txt', 'rs', 'py', 'toml', 'log', 'sql', 'sh', 'lock', 'html', 'css'].map(ext => `zq9.${ext}`)]
+const CREDENTIAL_NAMES = [
+  '.ssh', '.aws', '.kube', '.docker', '.gnupg', '.azure', '.oci', '.terraform.d', 'secrets', '.env', '.env.local', 'prod.env', '.envrc', '.netrc', '.git-credentials', '.npmrc', '.pypirc',
+  'id_rsa', 'id_ed25519', 'credentials', 'credentials.toml', 'credentials.json', '.credentials.json', '.claude.json', 'service-account.json', 'service-account-prod.json',
+  'server.pem', 'server.key', 'cert.p12', 'cert.pfx', 'app.jks', 'app.keystore', 'kubeconfig', 'prod.kubeconfig', 'prod.tfvars', 'prod.tfvars.json', 'terraform.tfstate',
+  'terraform.tfstate.backup', '.zsh_history', '.bash_history', 'fish_history', '.history',
+]
+const CONFIG_NAMES = ['gcloud', 'talkif', 'gh', 'op']
+// One-letter names make a glob that only fixes the first letter (`c*`, `s*`) generic.
+const ORDINARY_NAMES = ['zq9', ...'abcdefghijklmnopqrstuvwxyz'.split(''), ...['json', 'ts', 'tsx', 'js', 'mjs', 'md', 'yaml', 'yml', 'txt', 'rs', 'py', 'toml', 'log', 'sql', 'sh', 'lock', 'html', 'css'].map(ext => `zq9.${ext}`)]
 const MAX_EXPANSIONS = 64
 
 // `{a,b}` and `{a..c}` / `{1..3}` as the shell expands them; an unbalanced or
@@ -230,13 +280,13 @@ const readsOnly = (call: GuardedCall): boolean => {
 export const readOnlyDenial = (call: GuardedCall): string | undefined => {
   if (readsCredential(call)) {
     return (
-      `${call.tool} was not run: this task came from a phone call, and credential files (~/.ssh, ~/.aws, ~/.config/gcloud, ~/.config/talkif, .env files, keys, .netrc, credentials.json) are never read during one. ` +
+      `${call.tool} was not run: this turn came from Talkif (a phone call or another agent), and credential files (~/.ssh, ~/.aws, cloud and tool configs, .env and .envrc files, keys and certificates, kubeconfig, Terraform state and variables, shell history, credentials files) are never read in such a turn. ` +
       'Do not try another way to read it. Say which file you would check and why, so the developer can look in the terminal.'
     )
   }
   if (readsOnly(call)) return undefined
   return (
-    `${call.tool} was not run: this task came from a phone call and runs read-only (Talkif option callTasks: read-only). ` +
+    `${call.tool} was not run: this turn came from Talkif (a phone call or another agent) and runs read-only (Talkif option callTasks: read-only). ` +
     'Only reading tools work, in the foreground. Do not try another way to make the change. Finish the task with what you found ' +
     'and say exactly what you would change, so the developer can approve it in the terminal.'
   )
@@ -248,9 +298,14 @@ export const readOnlyDenial = (call: GuardedCall): string | undefined => {
  * after the turn ends, as a background one outlives it. A subagent started before
  * the call task, by the developer, or by another agent outside it is never covered,
  * even while a call task runs in the same session.
+ *
+ * A turn the plugin started with a prompt of its own that came from no call (another
+ * agent's update, question, submission or cancel; a teammate's interview answers) is covered
+ * the same way, but is not a call task's turn: turnId() leaves it out.
  */
 export class CallTaskScope {
   private turn: string | undefined
+  private fromCall = false
   // Started by a call task: covered for good.
   private readonly covered = new Set<string>()
   // Started outside a call task: never covered.
@@ -262,16 +317,21 @@ export class CallTaskScope {
 
   /** The call task's turn of the session, if one runs. */
   turnId(): string | undefined {
-    return this.turn
+    return this.fromCall ? this.turn : undefined
   }
 
-  startTurn(turnId: string): void {
+  /** A covered turn starts: a call task's (fromCall), or another prompt of the plugin's. */
+  startTurn(turnId: string, fromCall = true): void {
     this.turn = turnId
+    this.fromCall = fromCall
   }
 
   /** The turn ended (turnId) or a typed prompt replaced it (no id). */
   endTurn(turnId?: string): void {
-    if (turnId === undefined || this.turn === turnId) this.turn = undefined
+    if (turnId === undefined || this.turn === turnId) {
+      this.turn = undefined
+      this.fromCall = false
+    }
   }
 
   /** Whether a tool call or spawn in this loop (undefined: the session's own) is covered. */
