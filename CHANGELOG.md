@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.9 — 2026-12-04
+
+- **Talkif's cloud-agent session tools are no longer shown to Claude.** The bundled Talkif server's own session tools (`talkif_sessions`, `talkif_send`, `talkif_inbox`, …) act as a separate cloud agent, so every call to them from a Claude Code session was refused: a wasted call. They are now not offered at all, and tool search does not find them; a call that comes anyway is still refused with where to go instead. The plugin's own `talkif_setup`, `call_me` and task tools are unchanged.
+- **ListAgents says how old each recap is.** Each Talkif session's line ends with "recap 12 min old" when Talkif says when its recap last changed (needs the matching Talkif update; without it nothing is added). The list beside your messages stays without it, so it is not re-sent every minute.
+- **A short receipt when Talkif delivers.** When the other session takes a SendMessage within Talkif's wait, the result now carries its first words in one line ("It took it and said: \"Okay, I have started on it.\""), instead of only "Delivered".
+
 ## 0.31.8 — 2026-11-30
 
 - **Every turn Talkif starts runs read-only.** Not only a task from a call: a question, a review, a result, an update or a cancel from another session, and a teammate's answers to a `call_me` call now run read-only too (option `callTasks`, default `read-only`), with their subagents. Your own `call_me` (its answers, or that you did not answer) keeps the session's normal permissions, so it can act on your decision. The task tools still work, so a review can still be answered with `talkif_review` and a question with `talkif_answer`; `call_me` and SendMessage are refused there, and a question only you can answer is left for you in the terminal. With `callTasks: session` nothing changes.

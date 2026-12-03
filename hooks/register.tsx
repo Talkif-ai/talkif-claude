@@ -156,7 +156,7 @@ const TASK_TOOL_NAMES: ReadonlySet<string> = new Set(TASK_TOOLS.map(t => taskToo
 const PEERS_REFRESH_MS = 10 * 60_000
 // Sent as the User-Agent on every request to the backend and the bridge. Kept equal
 // to .claude-plugin/plugin.json's version: bump both together.
-export const VERSION = '0.31.8'
+export const VERSION = '0.31.9'
 const USER_AGENT = `talkif-claude/${VERSION}`
 // Debug pane: this session's bridge traffic, newest last (`/talkif traffic`; recorded only with the debug option).
 const TRAFFIC_PANE = 'talkif-traffic'
@@ -711,7 +711,8 @@ const personalBridge = (): Bridge | undefined => bridges.find(b => b.name === 'p
 
 // The other sessions this one can reach through Talkif, with what each works on.
 // lead: it is the developer's lead, answering for all of their sessions.
-export type Peer = { sessionId: string; label?: string; description?: string; handles: string[]; lead?: true }
+// describedAt: when the session's description last changed (ms), when Talkif says.
+export type Peer = { sessionId: string; label?: string; description?: string; describedAt?: number; handles: string[]; lead?: true }
 let peers: Peer[] = []
 let peersAt = 0
 // The list as last attached to a message; '' before the first.
@@ -733,6 +734,7 @@ export const parsePeers = (body: unknown): Peer[] => {
       sessionId: s.session_id as string,
       label: typeof s.label === 'string' ? s.label : undefined,
       description: typeof s.description === 'string' ? s.description : undefined,
+      ...(typeof s.described_at === 'string' && Number.isFinite(Date.parse(s.described_at)) ? { describedAt: Date.parse(s.described_at) } : {}),
       handles: Array.isArray(s.handles) ? s.handles.filter((handle): handle is string => typeof handle === 'string') : [],
       ...(s.lead === true ? { lead: true as const } : {}),
     }))
@@ -740,9 +742,25 @@ export const parsePeers = (body: unknown): Peer[] => {
     .sort((a, b) => (a.label ?? a.sessionId).localeCompare(b.label ?? b.sessionId))
 }
 
-export const peerLines = (list: readonly Peer[]): string =>
+/** How old a recap is, in words: "under a minute", "12 min", "3 h", "2 days". */
+export const recapAge = (ms: number): string => {
+  const minutes = Math.floor(Math.max(0, ms) / 60_000)
+  if (minutes < 1) return 'under a minute'
+  if (minutes < 60) return `${minutes} min`
+  const hours = Math.floor(minutes / 60)
+  return hours < 48 ? `${hours} h` : `${Math.floor(hours / 24)} days`
+}
+
+/**
+ * One line per session. With `now`, each recap says how old it is; without, the text stays
+ * the same while nothing changes (the per-message context compares it to decide whether to resend).
+ */
+export const peerLines = (list: readonly Peer[], now?: number): string =>
   list
-    .map(p => `- ${p.label ?? p.sessionId} [${p.lead ? 'the lead; ' : ''}takes: ${p.handles.join(', ') || 'nothing'}]${p.description ? `: ${p.description.replace(/\s*\n\s*/g, ' / ')}` : ''}`)
+    .map(p => {
+      const age = now !== undefined && p.description && p.describedAt !== undefined ? ` (recap ${recapAge(now - p.describedAt)} old)` : ''
+      return `- ${p.label ?? p.sessionId} [${p.lead ? 'the lead; ' : ''}takes: ${p.handles.join(', ') || 'nothing'}]${p.description ? `: ${p.description.replace(/\s*\n\s*/g, ' / ')}${age}` : ''}`
+    })
     .join('\n')
 
 /** A Talkif session by its id or its name (case does not matter); none when the name is not one session's. */
@@ -765,6 +783,12 @@ const rememberTask = (taskId: string, bridge: Bridge) => {
   }
 }
 
+/** A receiver's words for the sender's result: one line, at most 200 characters. */
+export const receiptWords = (text: string): string => {
+  const line = text.replace(/\s+/g, ' ').trim()
+  return line.length > 200 ? `${line.slice(0, 199)}…` : line
+}
+
 /** A message handed to a session through Talkif: whether Talkif took it, and what the model reads. */
 export type HandOver = { delivered: boolean; text: string }
 
@@ -782,15 +806,18 @@ async function talkifSend($: EngineInterface, to: string, text: string, task?: T
   const status = isRecord(body) && typeof body.status === 'string' ? body.status : 'ok'
   const name = isRecord(body) && typeof body.label === 'string' ? body.label : to
   const taskId = isRecord(body) && typeof body.requestId === 'string' ? body.requestId : undefined
+  // The receiver's own first words when it took the message within Talkif's wait ("Okay, I have started on it.").
+  const said = (status === 'ok' || status === 'started') && isRecord(body) && typeof body.text === 'string' ? receiptWords(body.text) : ''
+  const receipt = said ? ` It took it and said: ${JSON.stringify(said)}.` : ''
   switch (status) {
     case 'ok':
     case 'started':
     case 'pending':
       if (taskId) rememberTask(taskId, bridge)
       if (task && taskId) {
-        return { delivered: true, text: `Handed to ${name} as task ${taskId}. Its questions come to you as messages (answer with talkif_answer), and its submission comes back for your review (talkif_review).` }
+        return { delivered: true, text: `Handed to ${name} as task ${taskId}.${receipt} Its questions come to you as messages (answer with talkif_answer), and its submission comes back for your review (talkif_review).` }
       }
-      return { delivered: true, text: `Delivered through Talkif to ${name}. Its answer or updates will come to you as messages.` }
+      return { delivered: true, text: `Delivered through Talkif to ${name}.${receipt} Its answer or updates will come to you as messages.` }
     case 'busy':
       return { delivered: false, text: `Not delivered: ${name} is busy with another task. Try later, or send it to another session.` }
     case 'offline':
@@ -3332,7 +3359,7 @@ export const register: Register = (on, options) => {
         [
           LIST_AGENTS_TALKIF,
           untrustedNote('session-recap', 'Their names and what each says it works on follow.'),
-          fenceUntrusted('session-recap', peerLines(list)),
+          fenceUntrusted('session-recap', peerLines(list, Date.now())),
         ].join('\n'),
       ],
     }
@@ -3384,6 +3411,10 @@ export const register: Register = (on, options) => {
     return handed ? sendAnswer(r, handed) : r
   })
 
+  // Not offered to the model at all (not listed, and ToolSearch finds no hidden tool), so no
+  // call is wasted on them. The description and the refusal above stay for an engine that
+  // still lists or calls one.
+  on('tool.offer', ($, e, next) => (isMcpSessionTool(e.tool) ? { isOffered: false } : next(e)))
   on('tool.describe', ($, e, next) => (isMcpSessionTool(e.tool) ? { description: mcpSessionToolNote(e.tool), isDeferred: true } : next(e)))
 
   // The task tools: one move each on a task between sessions (delegation 2).

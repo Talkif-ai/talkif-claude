@@ -966,6 +966,25 @@ test('a call to the bundled server\'s session tools is refused with where to go 
   expect(world.requests.some(r => r.path.endsWith('/send'))).toBe(false)
 })
 
+test('the bundled server\'s session tools are not offered to the model at all; its API tools and ours are', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const world = fakeTalkif(on)
+  world.consent = true
+  // What the engine answers beneath every plugin: offered.
+  on('tool.offer', () => ({ isOffered: true }))
+  await startSession($)
+  await clock.settle()
+  const provider = { plugin: 'engine', tier: 'core' as const }
+  for (const offerFor of ['list', 'call'] as const) {
+    expect((await $.tool.offer({ tool: 'mcp__plugin_talkif_talkif__talkif_send', provider, for: offerFor })).isOffered).toBe(false)
+    expect((await $.tool.offer({ tool: 'mcp__plugin_talkif_talkif__talkif_sessions', provider, for: offerFor })).isOffered).toBe(false)
+    expect((await $.tool.offer({ tool: 'mcp__plugin_talkif_talkif__list_calls', provider, for: offerFor })).isOffered).toBe(true)
+    expect((await $.tool.offer({ tool: 'mcp__talkif__talkif_setup', provider, for: offerFor })).isOffered).toBe(true)
+    expect((await $.tool.offer({ tool: 'mcp__talkif__talkif_submit', provider, for: offerFor })).isOffered).toBe(true)
+  }
+})
+
 test('a refused tool registration does not stop the session from joining Talkif, and says why once', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
   const clock = mock.clock(on)
   mock.store(on)
@@ -2311,7 +2330,7 @@ const noOne = (to: string) => `No agent named '${to}' is reachable. Use ListAgen
  * (`answer` is the status it answers with).
  */
 function fakePeers(world: ReturnType<typeof fakeTalkif>) {
-  const peersWorld = { answer: 'ok', sends: [] as unknown[] }
+  const peersWorld: { answer: string; sends: unknown[]; text?: string } = { answer: 'ok', sends: [] }
   world.extra = (method, path, body) => {
     if (method === 'GET' && path === '/session-bridge/bridge-1/peers') {
       return fakeJson(200, { sessions: [{ session_id: 's-docs', label: 'docs writer', handles: ['ask', 'tell'] }, { session_id: 's-rev', label: 'reviewer', handles: ['tell'] }] })
@@ -2319,7 +2338,7 @@ function fakePeers(world: ReturnType<typeof fakeTalkif>) {
     if (method === 'POST' && path === '/session-bridge/bridge-1/send') {
       peersWorld.sends.push(body)
       const to = isObject(body) && typeof body.to === 'string' ? body.to : ''
-      return fakeJson(200, { status: peersWorld.answer, label: to, requestId: 'task-9' })
+      return fakeJson(200, { status: peersWorld.answer, label: to, requestId: 'task-9', ...(peersWorld.text === undefined ? {} : { text: peersWorld.text }) })
     }
     return undefined
   }
@@ -2483,6 +2502,59 @@ test('ListAgents: Talkif sessions follow Claude Code\'s own list; a name Claude 
   expect(context).toMatch(/- docs writer \[takes: ask, tell\]/)
   expect(context).not.toMatch(/- reviewer/)
   expect(LIST_AGENTS_TALKIF).not.toMatch(/other computers and agents/)
+})
+
+import { parsePeers as parseRecaps, peerLines as recapLines, recapAge, receiptWords } from '../hooks/register'
+
+test('recap age: shown only in the ListAgents lines, from described_at; absent field or no description, nothing', () => {
+  const now = Date.parse('2026-12-04T10:00:00Z')
+  const peers = parseRecaps({ sessions: [
+    { session_id: 'a', label: 'api', description: 'Fixing the importer', described_at: '2026-12-04T09:48:00Z', handles: ['ask'] },
+    { session_id: 'b', label: 'web', description: 'Landing copy', handles: ['ask'] },
+    { session_id: 'c', label: 'ops', described_at: 'not a time', handles: ['ask'] },
+  ] })
+  expect(peers.map(p => p.describedAt)).toEqual([Date.parse('2026-12-04T09:48:00Z'), undefined, undefined])
+  expect(recapLines(peers, now)).toBe('- api [takes: ask]: Fixing the importer (recap 12 min old)\n- ops [takes: ask]\n- web [takes: ask]: Landing copy')
+  // The per-message context: no age, so the text does not change every minute.
+  expect(recapLines(peers)).toBe('- api [takes: ask]: Fixing the importer\n- ops [takes: ask]\n- web [takes: ask]: Landing copy')
+  expect(recapAge(20_000)).toBe('under a minute')
+  expect(recapAge(3 * 3_600_000 + 5)).toBe('3 h')
+  expect(recapAge(3 * 86_400_000)).toBe('3 days')
+  expect(receiptWords('  Okay,\n I have   started on it. ')).toBe('Okay, I have started on it.')
+  expect(receiptWords('x'.repeat(300)).length).toBe(200)
+})
+
+test('ListAgents: each Talkif recap says how old it is', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const world = fakeTalkif(on)
+  world.consent = true
+  world.extra = (method, path) =>
+    method === 'GET' && path === '/session-bridge/bridge-1/peers'
+      ? fakeJson(200, { sessions: [{ session_id: 's-docs', label: 'docs writer', description: 'Release notes', described_at: new Date(Date.now() - 5 * 60_000).toISOString(), handles: ['ask', 'tell'] }] })
+      : undefined
+  on('tool.call', { tool: 'ListAgents' }, () => ({ result: { listing: '', sections: [] } }))
+  await startSession($)
+  await clock.settle()
+  const context = ((await $.tool.call({ tool: 'ListAgents' })).context ?? []).join('\n')
+  expect(context).toMatch(/- docs writer \[takes: ask, tell\]: Release notes \(recap \d+ min old\)/)
+})
+
+test('SendMessage through Talkif: the receiver\'s first words come back in the result as one short line', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const world = fakeTalkif(on)
+  world.consent = true
+  const talkif = fakePeers(world)
+  talkif.text = 'Okay, I have\nstarted on it.'
+  fakeSendMessage($, on, [], { raises: true })
+  await startSession($)
+  await clock.settle()
+  const handed = await send($, 'docs writer', 'Please check the release notes.')
+  expect(handed.result).toEqual({ success: true, message: 'Delivered through Talkif to docs writer. It took it and said: "Okay, I have started on it.". Its answer or updates will come to you as messages.' })
+  // Words that came with a status other than ok or started are never shown as a receipt.
+  talkif.answer = 'pending'
+  expect((await send($, 'docs writer', 'Again.')).result).toEqual({ success: true, message: 'Delivered through Talkif to docs writer. Its answer or updates will come to you as messages.' })
 })
 
 test('send results: only "nobody by that name" is handed on, answered in the shape the engine reads', () => {
