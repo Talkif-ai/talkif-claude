@@ -4,7 +4,8 @@
 
 - **Talkif's cloud-agent session tools are no longer shown to Claude.** The bundled Talkif server's own session tools (`talkif_sessions`, `talkif_send`, `talkif_inbox`, …) act as a separate cloud agent, so every call to them from a Claude Code session was refused: a wasted call. They are now not offered at all, and tool search does not find them; a call that comes anyway is still refused with where to go instead. The plugin's own `talkif_setup`, `call_me` and task tools are unchanged.
 - **ListAgents says how old each recap is.** Each Talkif session's line ends with "recap 12 min old" when Talkif says when its recap last changed (needs the matching Talkif update; without it nothing is added). The list beside your messages stays without it, so it is not re-sent every minute.
-- **A short receipt when Talkif delivers.** When the other session takes a SendMessage within Talkif's wait, the result now carries its first words in one line ("It took it and said: \"Okay, I have started on it.\""), instead of only "Delivered".
+- **One session, one entry, both names.** Each session on this computer learns its own ListAgents name and ref (from the line Claude Code starts its own listing with) and keeps "this name and ref is that Talkif session" in the plugin's store for 24 hours, refreshed while it runs and removed when it ends. ListAgents in another session then shows such a session once, on its Claude Code row: `deploy-f7 [ed3f84] = Talkif "customer notice fix" …`, with its recap; either name reaches it. A session without such a link is listed as before; nothing is ever matched by its description.
+- **A short receipt when Talkif delivers.** When the other session takes a SendMessage within Talkif's wait, the result says so, and its first words (one line, at most 200 characters) come with it as data from that session, instead of only "Delivered".
 
 ## 0.31.8 — 2026-11-30
 

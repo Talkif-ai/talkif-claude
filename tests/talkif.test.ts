@@ -2551,10 +2551,96 @@ test('SendMessage through Talkif: the receiver\'s first words come back in the r
   await startSession($)
   await clock.settle()
   const handed = await send($, 'docs writer', 'Please check the release notes.')
-  expect(handed.result).toEqual({ success: true, message: 'Delivered through Talkif to docs writer. It took it and said: "Okay, I have started on it.". Its answer or updates will come to you as messages.' })
+  expect(handed.result).toEqual({ success: true, message: 'Delivered through Talkif to docs writer. It took it; its first words follow as context. Its answer or updates will come to you as messages.' })
+  const words = (handed.context ?? []).join('\n')
+  expect(words).toMatch(/<session-messages untrusted="true">\nOkay, I have started on it\.\n<\/session-messages>/)
   // Words that came with a status other than ok or started are never shown as a receipt.
   talkif.answer = 'pending'
   expect((await send($, 'docs writer', 'Again.')).result).toEqual({ success: true, message: 'Delivered through Talkif to docs writer. Its answer or updates will come to you as messages.' })
+})
+
+import { parseOwnName, parseLink, linkPeers, linkedLines, linkStoreKey, LIST_AGENTS_LINKED } from '../hooks/register'
+
+test('own name: only the anchored "This session is <name> [<ref>]" opening is read', () => {
+  expect(parseOwnName({ listing: 'This session is deploy-d5 [1011a4] — the name other sessions use to message it.\nPeer sessions (1):' })).toEqual({ name: 'deploy-d5', ref: '1011a4' })
+  expect(parseOwnName({ listing: 'Peer sessions (1):\nThis session is deploy-d5 [1011a4]' })).toBe(undefined)
+  expect(parseOwnName({ listing: 'This session is deploy-d5 (no ref)' })).toBe(undefined)
+  expect(parseOwnName({ listing: 'This session is deploy-d5 [XYZ]' })).toBe(undefined)
+  expect(parseOwnName({ listing: '' })).toBe(undefined)
+  expect(parseOwnName('This session is a [1]')).toBe(undefined)
+})
+
+test('links: exact name and ref, fresh, and only to a Talkif session in the current list; one label twice links each to its own row', () => {
+  const now = Date.parse('2026-12-04T10:00:00Z')
+  const fresh = now - 60_000
+  expect(parseLink({ name: 'a', ref: '1', sessionId: 's', at: now - 25 * 3_600_000 }, now)).toBe(undefined)
+  expect(parseLink({ name: 'a', ref: '1', sessionId: 's' }, now)).toBe(undefined)
+  expect(linkStoreKey({ name: 'deploy-f7', ref: 'ed3f84' })).toBe('cc-session:ed3f84:deploy-f7')
+  const list = [
+    { sessionId: 's-1', label: 'fix', handles: ['tell'] },
+    { sessionId: 's-2', label: 'fix', handles: ['tell'] },
+    { sessionId: 's-3', label: 'web', handles: ['ask'] },
+  ]
+  const rows = [{ name: 'deploy-f7', ref: 'ed3f84' }, { name: 'api-a1', ref: '00aa11' }, { name: 'gone-1', ref: 'bbbb' }, { name: 'deploy-f7', ref: 'ffff00' }]
+  const links = [
+    { name: 'api-a1', ref: '00aa11', sessionId: 's-2', at: fresh },
+    { name: 'deploy-f7', ref: 'ed3f84', sessionId: 's-1', at: fresh },
+    // A Talkif session no longer listed, and a same name under another ref: neither links.
+    { name: 'gone-1', ref: 'bbbb', sessionId: 's-old', at: fresh },
+  ]
+  const { linked, rest } = linkPeers(rows, links, list)
+  expect(linked.map(l => [l.row.name, l.row.ref, l.peer.sessionId])).toEqual([['deploy-f7', 'ed3f84', 's-1'], ['api-a1', '00aa11', 's-2']])
+  expect(rest.map(p => p.sessionId)).toEqual(['s-3'])
+  expect(linkedLines(linked, now)).toBe('- deploy-f7 [ed3f84] = Talkif "fix" [takes: tell]\n- api-a1 [00aa11] = Talkif "fix" [takes: tell]')
+})
+
+test('ListAgents: a session learns its own name, keeps its link, shows a linked peer once on its row, and drops the link at the end', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const kept = memoryStore(on)
+  const world = fakeTalkif(on)
+  world.consent = true
+  world.extra = (method, path) =>
+    method === 'GET' && path === '/session-bridge/bridge-1/peers'
+      ? fakeJson(200, { sessions: [
+        { session_id: 's-fix', label: 'customer notice fix', description: 'Fixing checks', handles: ['tell'] },
+        { session_id: 's-docs', label: 'docs writer', handles: ['ask'] },
+        { session_id: 's-old', label: 'old one', handles: ['ask'] },
+      ] })
+      : undefined
+  on('session.end', () => ({ sessionId: 'session-test' }))
+  on('tool.call', { tool: 'ListAgents' }, () => ({ result: {
+    listing: 'This session is deploy-d5 [1011a4] — the name other sessions use to message it.',
+    sections: [{ kind: 'sessions', total: 2, rows: [{ name: 'deploy-f7', ref: 'ed3f84' }, { name: 'gone-2', ref: 'cccc' }] }],
+  } }))
+  kept.set('cc-session:ed3f84:deploy-f7', { name: 'deploy-f7', ref: 'ed3f84', sessionId: 's-fix', at: Date.now() })
+  // Stale: written 2 days ago; it never links and is removed.
+  kept.set('cc-session:cccc:gone-2', { name: 'gone-2', ref: 'cccc', sessionId: 's-old', at: Date.now() - 48 * 3_600_000 })
+  await startSession($)
+  await clock.settle()
+  expect(kept.get('cc-session:1011a4:deploy-d5')).toMatchObject({ name: 'deploy-d5', ref: '1011a4', sessionId: 'bridge-1' })
+  const context = ((await $.tool.call({ tool: 'ListAgents' })).context ?? []).join('\n')
+  expect(context).toContain(LIST_AGENTS_LINKED)
+  expect(context).toMatch(/- deploy-f7 \[ed3f84\] = Talkif "customer notice fix" \[takes: tell\]: Fixing checks/)
+  expect(context).not.toMatch(/^- customer notice fix/m)
+  expect(context).toMatch(/^- docs writer \[takes: ask\]/m)
+  expect(context).toMatch(/^- old one \[takes: ask\]/m)
+  expect(context).not.toMatch(/gone-2 \[cccc\] =/)
+  expect(kept.has('cc-session:cccc:gone-2')).toBe(false)
+  await $.session.end({ reason: 'other', sessionId: 'session-test', resume: { id: 'session-test' } })
+  expect(kept.has('cc-session:1011a4:deploy-d5')).toBe(false)
+})
+
+test('ListAgents: no own-name line, no link kept', { options: { apiKey: 'tif_test_FAKE' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const kept = memoryStore(on)
+  const world = fakeTalkif(on)
+  world.consent = true
+  fakePeers(world)
+  on('tool.call', { tool: 'ListAgents' }, () => ({ result: { listing: 'Peer sessions (0):', sections: [] } }))
+  await startSession($)
+  await clock.settle()
+  await $.tool.call({ tool: 'ListAgents' })
+  expect([...kept.keys()].some(k => k.startsWith('cc-session:'))).toBe(false)
 })
 
 test('send results: only "nobody by that name" is handed on, answered in the shape the engine reads', () => {

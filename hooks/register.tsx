@@ -755,13 +755,114 @@ export const recapAge = (ms: number): string => {
  * One line per session. With `now`, each recap says how old it is; without, the text stays
  * the same while nothing changes (the per-message context compares it to decide whether to resend).
  */
-export const peerLines = (list: readonly Peer[], now?: number): string =>
-  list
-    .map(p => {
-      const age = now !== undefined && p.description && p.describedAt !== undefined ? ` (recap ${recapAge(now - p.describedAt)} old)` : ''
-      return `- ${p.label ?? p.sessionId} [${p.lead ? 'the lead; ' : ''}takes: ${p.handles.join(', ') || 'nothing'}]${p.description ? `: ${p.description.replace(/\s*\n\s*/g, ' / ')}${age}` : ''}`
-    })
-    .join('\n')
+export const peerLines = (list: readonly Peer[], now?: number): string => list.map(p => `- ${peerLine(p, p.label ?? p.sessionId, now)}`).join('\n')
+
+/** A session's line after its shown name: what it takes, then its recap (with its age when `now` is given). */
+const peerLine = (p: Peer, shown: string, now?: number): string => {
+  const age = now !== undefined && p.description && p.describedAt !== undefined ? ` (recap ${recapAge(now - p.describedAt)} old)` : ''
+  return `${shown} [${p.lead ? 'the lead; ' : ''}takes: ${p.handles.join(', ') || 'nothing'}]${p.description ? `: ${p.description.replace(/\s*\n\s*/g, ' / ')}${age}` : ''}`
+}
+
+// The link between a Claude Code session's own name in ListAgents and its Talkif session.
+// Each session learns its own name and ref from its own ListAgents answer (the line Claude Code
+// starts it with) and keeps "name [ref] is Talkif session X" in the plugin's store, which every
+// session on this computer reads. Another session's ListAgents then shows that Talkif session on
+// the Claude Code row of that exact name and ref. No line, no entry, an old entry or a Talkif
+// session not in the current list: no link, and the session is listed as before.
+export type OwnName = { name: string; ref: string }
+export type SessionLink = OwnName & { sessionId: string; at: number }
+const LINK_PREFIX = 'cc-session:'
+const LINK_KEEP_MS = 24 * 3_600_000
+export const linkStoreKey = (own: OwnName): string => `${LINK_PREFIX}${own.ref}:${own.name}`
+
+/** This session's own name and ref, from the start of its ListAgents listing; none when it does not start so. */
+export const parseOwnName = (result: unknown): OwnName | undefined => {
+  const listing = isRecord(result) && typeof result.listing === 'string' ? result.listing : ''
+  const m = /^This session is (\S+) \[([0-9a-f]+)\]/.exec(listing)
+  return m?.[1] && m[2] ? { name: m[1], ref: m[2] } : undefined
+}
+
+/** A stored link, when well formed and written in the last 24 hours. */
+export const parseLink = (saved: unknown, now: number): SessionLink | undefined => {
+  if (!isRecord(saved)) return undefined
+  const { name, ref, sessionId, at } = saved
+  if (typeof name !== 'string' || typeof ref !== 'string' || typeof sessionId !== 'string' || typeof at !== 'number') return undefined
+  return now - at >= 0 && now - at < LINK_KEEP_MS ? { name, ref, sessionId, at } : undefined
+}
+
+/** The Claude Code rows ListAgents listed with both a name and a ref. */
+export const listedRows = (result: unknown): OwnName[] => {
+  const rows: OwnName[] = []
+  const sections = isRecord(result) && Array.isArray(result.sections) ? result.sections : []
+  for (const section of sections) {
+    const list = isRecord(section) && Array.isArray(section.rows) ? section.rows : []
+    for (const row of list) if (isRecord(row) && typeof row.name === 'string' && typeof row.ref === 'string') rows.push({ name: row.name, ref: row.ref })
+  }
+  return rows
+}
+
+/**
+ * Pairs Claude Code rows with Talkif peers through stored links. A link counts only when its
+ * name and ref are the row's exactly and its Talkif session is in `list`; each peer pairs once.
+ */
+export const linkPeers = (rows: readonly OwnName[], links: readonly SessionLink[], list: readonly Peer[]): { linked: { row: OwnName; peer: Peer }[]; rest: Peer[] } => {
+  const linked: { row: OwnName; peer: Peer }[] = []
+  const used = new Set<string>()
+  for (const row of rows) {
+    const link = links.find(l => l.name === row.name && l.ref === row.ref)
+    const peer = link ? list.find(p => p.sessionId === link.sessionId && !used.has(p.sessionId)) : undefined
+    if (!peer) continue
+    used.add(peer.sessionId)
+    linked.push({ row, peer })
+  }
+  return { linked, rest: list.filter(p => !used.has(p.sessionId)) }
+}
+
+/** A linked session: its Claude Code name and ref, then its Talkif line. */
+export const linkedLines = (linked: readonly { row: OwnName; peer: Peer }[], now: number): string =>
+  linked.map(({ row, peer }) => `- ${row.name} [${row.ref}] = ${peerLine(peer, `Talkif "${peer.label ?? peer.sessionId}"`, now)}`).join('\n')
+
+let ownName: OwnName | undefined
+let ownNameAsked = false
+let savedLinkKey: string | undefined
+
+/** Keeps this session's link in the store, fresh, under its current name; drops the old one after a rename. */
+async function saveOwnLink($: EngineInterface) {
+  const session = connectedBridge()?.session
+  if (!ownName || !session) return
+  const key = linkStoreKey(ownName)
+  if (savedLinkKey && savedLinkKey !== key) await $.store.delete(savedLinkKey)
+  await $.store.set(key, { ...ownName, sessionId: session, at: Date.now() })
+  savedLinkKey = key
+}
+
+/** Learns this session's own name from a ListAgents answer it got; nothing when the answer does not say it. */
+async function learnOwnName($: EngineInterface, result: unknown) {
+  const found = parseOwnName(result)
+  if (!found) return
+  ownName = found
+  await saveOwnLink($)
+}
+
+/** Once a session joined Talkif: asks ListAgents once for this session's own name. */
+async function askOwnName($: EngineInterface) {
+  if (ownName || ownNameAsked) return
+  ownNameAsked = true
+  const r = await $.tool.call({ tool: 'ListAgents' })
+  if (r.deny === undefined && !r.isError) await learnOwnName($, r.result)
+}
+
+/** Stored links still current; older or unreadable ones are removed. */
+async function currentLinks($: EngineInterface, now: number): Promise<SessionLink[]> {
+  const links: SessionLink[] = []
+  for (const key of await $.store.keys()) {
+    if (!key.startsWith(LINK_PREFIX)) continue
+    const link = parseLink(await $.store.get(key), now)
+    if (link) links.push(link)
+    else await $.store.delete(key)
+  }
+  return links
+}
 
 /** A Talkif session by its id or its name (case does not matter); none when the name is not one session's. */
 export const pickPeer = (list: readonly Peer[], to: string): Peer | undefined => {
@@ -790,7 +891,8 @@ export const receiptWords = (text: string): string => {
 }
 
 /** A message handed to a session through Talkif: whether Talkif took it, and what the model reads. */
-export type HandOver = { delivered: boolean; text: string }
+// said: the receiver's own first words when it took the message (shown fenced, as its data).
+export type HandOver = { delivered: boolean; text: string; said?: string }
 
 /**
  * Hands `text` to another session through Talkif: a task with a contract when `task` is
@@ -808,16 +910,17 @@ async function talkifSend($: EngineInterface, to: string, text: string, task?: T
   const taskId = isRecord(body) && typeof body.requestId === 'string' ? body.requestId : undefined
   // The receiver's own first words when it took the message within Talkif's wait ("Okay, I have started on it.").
   const said = (status === 'ok' || status === 'started') && isRecord(body) && typeof body.text === 'string' ? receiptWords(body.text) : ''
-  const receipt = said ? ` It took it and said: ${JSON.stringify(said)}.` : ''
+  const receipt = said ? ' It took it; its first words follow as context.' : ''
+  const words = said ? { said } : {}
   switch (status) {
     case 'ok':
     case 'started':
     case 'pending':
       if (taskId) rememberTask(taskId, bridge)
       if (task && taskId) {
-        return { delivered: true, text: `Handed to ${name} as task ${taskId}.${receipt} Its questions come to you as messages (answer with talkif_answer), and its submission comes back for your review (talkif_review).` }
+        return { delivered: true, text: `Handed to ${name} as task ${taskId}.${receipt} Its questions come to you as messages (answer with talkif_answer), and its submission comes back for your review (talkif_review).`, ...words }
       }
-      return { delivered: true, text: `Delivered through Talkif to ${name}.${receipt} Its answer or updates will come to you as messages.` }
+      return { delivered: true, text: `Delivered through Talkif to ${name}.${receipt} Its answer or updates will come to you as messages.`, ...words }
     case 'busy':
       return { delivered: false, text: `Not delivered: ${name} is busy with another task. Try later, or send it to another session.` }
     case 'offline':
@@ -891,8 +994,10 @@ const claimWatch = (key: string): SendWatch | undefined => sendWatches.get(key)?
  * engine's result is `{ success, message }` (it reads nothing else); an older engine's
  * errored result took plain text.
  */
-export const sendAnswer = (r: { isError?: true }, handed: HandOver): { result: string | { success: boolean; message: string } } =>
-  ({ result: r.isError ? handed.text : { success: handed.delivered, message: handed.text } })
+export const sendAnswer = (r: { isError?: true }, handed: HandOver): { result: string | { success: boolean; message: string }; context?: string[] } => ({
+  result: r.isError ? handed.text : { success: handed.delivered, message: handed.text },
+  ...(handed.said ? { context: [[untrustedNote('session-messages', 'The other session\'s first words on it follow.'), fenceUntrusted('session-messages', handed.said)].join('\n')] } : {}),
+})
 
 /** The names ListAgents lists for Claude Code's own agents and sessions, lowercase. */
 export const listedNames = (result: unknown): Set<string> => {
@@ -907,6 +1012,9 @@ export const listedNames = (result: unknown): Set<string> => {
 
 export const LIST_AGENTS_TALKIF =
   'Also reachable through Talkif: your sessions on this computer and on others, and other agents. SendMessage to one of these names hands it over through Talkif; the answer or updates come back as messages. A session on this computer can be in both lists under two names: either name reaches it.'
+
+export const LIST_AGENTS_LINKED =
+  'These sessions listed above are also on Talkif, under the Talkif name shown after "=": the same session, and either name reaches it.'
 
 type TaskAction = 'accept' | 'decline' | 'question' | 'answer' | 'submit' | 'review'
 
@@ -929,6 +1037,8 @@ async function refreshPeers($: EngineInterface): Promise<Peer[]> {
   if (!res.ok) return peers
   peers = parsePeers(JSON.parse(res.text))
   peersAt = Date.now()
+  // Every refresh keeps this session's link fresh (it counts for 24 hours).
+  await saveOwnLink($).catch(err => $.ui.log(`could not keep this session's name link: ${String(err)}`))
   return peers
 }
 
@@ -1224,6 +1334,8 @@ async function bridgeRegister($: EngineInterface, bridge: Bridge): Promise<boole
   if (bridge.session && lastDescribed === 0) describeSelf($).catch(err => $.ui.log(`bridge: describe failed: ${String(err)}`))
   // Which other sessions are working right now, for this session's context.
   if (bridge.session) refreshPeers($).catch(() => undefined)
+  // This session's own Claude Code name, so other sessions here can show both of its names together.
+  if (bridge.session) askOwnName($).catch(err => $.ui.log(`could not learn this session's own name: ${String(err)}`))
   // Once: the flow's name for /talkif ("Call <flow> in the Talkif app"). A missing flow shows in /talkif setup.
   if (bridge.session && !flow) {
     await resolveFlow($)
@@ -3347,22 +3459,27 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: 'ListAgents' }, async ($, e, next) => {
     const r = await next(e)
     if (r.deny !== undefined || r.isError) return r
-    // A session on this computer is in both lists. One whose Talkif name is also a name
-    // Claude Code lists is left out here: a SendMessage to that name goes to Claude Code's.
+    // This session's own answer names it: keep its link for the other sessions here.
+    await learnOwnName($, r.result).catch(err => $.ui.log(`could not keep this session's name link: ${String(err)}`))
+    const now = Date.now()
+    const all = await refreshPeers($).catch(() => peers)
+    // A session on this computer is in both lists: one whose link says so is shown once, on its Claude Code row.
+    const links = await currentLinks($, now).catch(() => [])
+    const { linked, rest } = linkPeers(listedRows(r.result), links, all)
+    // Of the others, one whose Talkif name is also a name Claude Code lists is left out here:
+    // a SendMessage to that name goes to Claude Code's.
     const own = listedNames(r.result)
-    const list = (await refreshPeers($).catch(() => peers)).filter(p => !own.has((p.label ?? p.sessionId).trim().toLowerCase()))
-    if (!list.length) return r
-    return {
-      ...r,
-      context: [
-        ...(r.context ?? []),
-        [
-          LIST_AGENTS_TALKIF,
-          untrustedNote('session-recap', 'Their names and what each says it works on follow.'),
-          fenceUntrusted('session-recap', peerLines(list, Date.now())),
-        ].join('\n'),
-      ],
-    }
+    const list = rest.filter(p => !own.has((p.label ?? p.sessionId).trim().toLowerCase()))
+    if (!list.length && !linked.length) return r
+    const blocks = [
+      ...(linked.length
+        ? [[LIST_AGENTS_LINKED, untrustedNote('session-recap', 'Each Claude Code name and ref, its Talkif name and what it says it works on follow.'), fenceUntrusted('session-recap', linkedLines(linked, now))].join('\n')]
+        : []),
+      ...(list.length
+        ? [[LIST_AGENTS_TALKIF, untrustedNote('session-recap', 'Their names and what each says it works on follow.'), fenceUntrusted('session-recap', peerLines(list, now))].join('\n')]
+        : []),
+    ]
+    return { ...r, context: [...(r.context ?? []), ...blocks] }
   })
 
   // Every message for another agent or session passes here (the model's SendMessage, a
@@ -3512,6 +3629,8 @@ export const register: Register = (on, options) => {
 
   // Leave the bridge at once on exit instead of lingering until the 90 s TTL.
   on('session.end', async ($, e, next) => {
+    if (savedLinkKey) await $.store.delete(savedLinkKey).catch(() => undefined)
+    savedLinkKey = undefined
     for (const bridge of bridges) {
       if (!bridge.session) continue
       await bridgeFetch($, bridge, `/${bridge.session}`, 'DELETE').catch(() => undefined)
