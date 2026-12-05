@@ -771,9 +771,14 @@ const peerLine = (p: Peer, shown: string, now?: number): string => {
 // session not in the current list: no link, and the session is listed as before.
 export type OwnName = { name: string; ref: string }
 export type SessionLink = OwnName & { sessionId: string; at: number }
-const LINK_PREFIX = 'cc-session:'
 const LINK_KEEP_MS = 24 * 3_600_000
-export const linkStoreKey = (own: OwnName): string => `${LINK_PREFIX}${own.ref}:${own.name}`
+// An entry is written again only when missing, changed or this old, not at every peers refresh.
+const LINK_REWRITE_MS = 12 * 3_600_000
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const HEX = /^[0-9a-f]+$/
+/** Links of one Talkif backend and account: an entry of another is never read. */
+export const linkScope = (url: string, account: string): string => `cc-session:${url}:${account}:`
+export const linkStoreKey = (scope: string, own: OwnName): string => `${scope}${own.ref}:${own.name}`
 
 /** This session's own name and ref, from the start of its ListAgents listing; none when it does not start so. */
 export const parseOwnName = (result: unknown): OwnName | undefined => {
@@ -782,12 +787,23 @@ export const parseOwnName = (result: unknown): OwnName | undefined => {
   return m?.[1] && m[2] ? { name: m[1], ref: m[2] } : undefined
 }
 
-/** A stored link, when well formed and written in the last 24 hours. */
-export const parseLink = (saved: unknown, now: number): SessionLink | undefined => {
+/**
+ * A stored link, read from its key's part after the scope (`<ref>:<name>`): only when its name
+ * and ref are the key's, the ref is hex, the Talkif session id is a UUID, and it was written in
+ * the last 24 hours.
+ */
+export const parseLink = (keyTail: string, saved: unknown, now: number): SessionLink | undefined => {
   if (!isRecord(saved)) return undefined
   const { name, ref, sessionId, at } = saved
   if (typeof name !== 'string' || typeof ref !== 'string' || typeof sessionId !== 'string' || typeof at !== 'number') return undefined
+  if (keyTail !== `${ref}:${name}` || !HEX.test(ref) || !UUID.test(sessionId)) return undefined
   return now - at >= 0 && now - at < LINK_KEEP_MS ? { name, ref, sessionId, at } : undefined
+}
+
+/** Whether this session's entry must be written: missing, another session or name, or 12 hours old. */
+export const linkNeedsWrite = (saved: unknown, want: OwnName & { sessionId: string }, now: number): boolean => {
+  if (!isRecord(saved)) return true
+  return saved.name !== want.name || saved.ref !== want.ref || saved.sessionId !== want.sessionId || typeof saved.at !== 'number' || now - saved.at < 0 || now - saved.at >= LINK_REWRITE_MS
 }
 
 /** The Claude Code rows ListAgents listed with both a name and a ref. */
@@ -823,17 +839,28 @@ export const linkedLines = (linked: readonly { row: OwnName; peer: Peer }[], now
   linked.map(({ row, peer }) => `- ${row.name} [${row.ref}] = ${peerLine(peer, `Talkif "${peer.label ?? peer.sessionId}"`, now)}`).join('\n')
 
 let ownName: OwnName | undefined
-let ownNameAsked = false
 let savedLinkKey: string | undefined
+// Set at session end: a refresh still running then never writes the link again.
+let linksEnded = false
 
-/** Keeps this session's link in the store, fresh, under its current name; drops the old one after a rename. */
+/** This bridge's scope: its backend URL and its account. */
+const bridgeLinkScope = async ($: EngineInterface, bridge: Bridge): Promise<string> => linkScope((await loadEnv($)).url, bridge.name)
+
+/** Keeps this session's link in the store under its current name; drops the old one after a rename. */
 async function saveOwnLink($: EngineInterface) {
-  const session = connectedBridge()?.session
-  if (!ownName || !session) return
-  const key = linkStoreKey(ownName)
+  const bridge = connectedBridge()
+  const session = bridge?.session
+  if (linksEnded || !ownName || !bridge || !session) return
+  const key = linkStoreKey(await bridgeLinkScope($, bridge), ownName)
+  const want = { ...ownName, sessionId: session }
+  const now = Date.now()
+  const write = savedLinkKey !== key || linkNeedsWrite(await $.store.get(key), want, now)
+  if (linksEnded || !write) return
   if (savedLinkKey && savedLinkKey !== key) await $.store.delete(savedLinkKey)
-  await $.store.set(key, { ...ownName, sessionId: session, at: Date.now() })
+  await $.store.set(key, { ...want, at: now })
   savedLinkKey = key
+  // The session ended while this was written: take it back.
+  if (linksEnded) await $.store.delete(key)
 }
 
 /** Learns this session's own name from a ListAgents answer it got; nothing when the answer does not say it. */
@@ -844,20 +871,16 @@ async function learnOwnName($: EngineInterface, result: unknown) {
   await saveOwnLink($)
 }
 
-/** Once a session joined Talkif: asks ListAgents once for this session's own name. */
-async function askOwnName($: EngineInterface) {
-  if (ownName || ownNameAsked) return
-  ownNameAsked = true
-  const r = await $.tool.call({ tool: 'ListAgents' })
-  if (r.deny === undefined && !r.isError) await learnOwnName($, r.result)
-}
-
-/** Stored links still current; older or unreadable ones are removed. */
+/** Stored links of this backend and account still current; older or unreadable ones are removed. */
 async function currentLinks($: EngineInterface, now: number): Promise<SessionLink[]> {
+  const bridge = connectedBridge()
+  if (!bridge) return []
+  const scope = await bridgeLinkScope($, bridge)
   const links: SessionLink[] = []
   for (const key of await $.store.keys()) {
-    if (!key.startsWith(LINK_PREFIX)) continue
-    const link = parseLink(await $.store.get(key), now)
+    // This session's own entry is never another session's link, and is kept by saveOwnLink.
+    if (!key.startsWith(scope) || key === savedLinkKey) continue
+    const link = parseLink(key.slice(scope.length), await $.store.get(key), now)
     if (link) links.push(link)
     else await $.store.delete(key)
   }
@@ -1037,7 +1060,7 @@ async function refreshPeers($: EngineInterface): Promise<Peer[]> {
   if (!res.ok) return peers
   peers = parsePeers(JSON.parse(res.text))
   peersAt = Date.now()
-  // Every refresh keeps this session's link fresh (it counts for 24 hours).
+  // Keeps this session's link (written only when missing, changed or 12 hours old).
   await saveOwnLink($).catch(err => $.ui.log(`could not keep this session's name link: ${String(err)}`))
   return peers
 }
@@ -1334,8 +1357,6 @@ async function bridgeRegister($: EngineInterface, bridge: Bridge): Promise<boole
   if (bridge.session && lastDescribed === 0) describeSelf($).catch(err => $.ui.log(`bridge: describe failed: ${String(err)}`))
   // Which other sessions are working right now, for this session's context.
   if (bridge.session) refreshPeers($).catch(() => undefined)
-  // This session's own Claude Code name, so other sessions here can show both of its names together.
-  if (bridge.session) askOwnName($).catch(err => $.ui.log(`could not learn this session's own name: ${String(err)}`))
   // Once: the flow's name for /talkif ("Call <flow> in the Talkif app"). A missing flow shows in /talkif setup.
   if (bridge.session && !flow) {
     await resolveFlow($)
@@ -3398,6 +3419,10 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     sessionCwd = e.cwd
+    // A new session (also after an earlier one in this process ended) learns its own name again.
+    ownName = undefined
+    savedLinkKey = undefined
+    linksEnded = false
     // The folders option limits which sessions join (empty: every session).
     const { home } = await homeOf($)
     if (!folderAllowed(e.cwd, parseFolders(optFolders, home))) return next(e)
@@ -3629,6 +3654,7 @@ export const register: Register = (on, options) => {
 
   // Leave the bridge at once on exit instead of lingering until the 90 s TTL.
   on('session.end', async ($, e, next) => {
+    linksEnded = true
     if (savedLinkKey) await $.store.delete(savedLinkKey).catch(() => undefined)
     savedLinkKey = undefined
     for (const bridge of bridges) {
